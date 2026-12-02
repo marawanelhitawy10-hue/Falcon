@@ -11,12 +11,30 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout HC Source
+      - name: Checkout Main Repository
         uses: actions/checkout@v4
         with:
-          ref: hc-engine-source
+          ref: main
 
-      - name: Scan HC Engine
+      - name: Extract FalconVPN ZIP
+        shell: bash
+        run: |
+          ZIP="FalconVPN-v0.31.21-ROOT-FIX-RETRY.zip"
+
+          if [ ! -f "$ZIP" ]; then
+            echo "Project ZIP not found"
+            ls -lah
+            exit 1
+          fi
+
+          unzip -t "$ZIP"
+          mkdir extracted
+          unzip -q "$ZIP" -d extracted
+
+          echo "Extracted files:"
+          find extracted -type f | wc -l
+
+      - name: Scan HC Components
         shell: bash
         run: |
           python3 <<'PY'
@@ -26,14 +44,13 @@ jobs:
           import zipfile
           from pathlib import Path
 
-          root = Path(".")
+          root = Path("extracted")
           output = Path("hc-audit")
           output.mkdir(exist_ok=True)
 
           extensions = {
               ".kt", ".java", ".kts", ".gradle",
-              ".cpp", ".c", ".h", ".hpp",
-              ".xml", ".json", ".pro"
+              ".cpp", ".c", ".h", ".hpp", ".xml"
           }
 
           keywords = [
@@ -57,7 +74,10 @@ jobs:
           }
 
           matched = []
-          report = []
+          report = [
+              "FALCONVPN HC ENGINE AUDIT",
+              "=" * 45
+          ]
 
           for current, dirs, files in os.walk(root):
               dirs[:] = [d for d in dirs if d not in ignored]
@@ -69,23 +89,29 @@ jobs:
                       continue
 
                   try:
-                      content = path.read_text(
+                      lines = path.read_text(
                           encoding="utf-8",
                           errors="ignore"
-                      )
+                      ).splitlines()
                   except Exception:
                       continue
 
-                  found = [
-                      word for word in keywords
-                      if re.search(
-                          re.escape(word),
-                          content,
-                          re.IGNORECASE
-                      )
-                  ]
+                  found = set()
+                  locations = []
 
-                  important_name = any(
+                  for number, line in enumerate(lines, 1):
+                      for word in keywords:
+                          if re.search(
+                              re.escape(word),
+                              line,
+                              re.IGNORECASE
+                          ):
+                              found.add(word)
+                              locations.append(
+                                  (number, word)
+                              )
+
+                  important = any(
                       name.lower() in filename.lower()
                       for name in [
                           "HcrNativeCodec",
@@ -95,45 +121,31 @@ jobs:
                       ]
                   )
 
-                  if found or important_name:
-                      matched.append((path, found))
+                  if found or important:
+                      matched.append(path)
 
-          report.append("FALCONVPN HC ENGINE AUDIT")
-          report.append("=" * 45)
-          report.append(f"Matched files: {len(matched)}")
-          report.append("")
+                      report.append("")
+                      report.append(f"FILE: {path}")
+                      report.append(
+                          "MATCHES: " + ", ".join(sorted(found))
+                      )
 
-          for path, found in matched:
-              report.append(f"FILE: {path}")
-              report.append(
-                  "MATCHES: " + ", ".join(found)
-              )
-
-              destination = output / "source" / path
-              destination.parent.mkdir(
-                  parents=True,
-                  exist_ok=True
-              )
-              shutil.copy2(path, destination)
-
-              try:
-                  lines = path.read_text(
-                      encoding="utf-8",
-                      errors="ignore"
-                  ).splitlines()
-
-                  for number, line in enumerate(lines, 1):
-                      if any(
-                          word.lower() in line.lower()
-                          for word in keywords
-                      ):
+                      for number, word in locations:
                           report.append(
-                              f"  {number}: {line[:250]}"
+                              f"LINE {number}: {word}"
                           )
-              except Exception:
-                  pass
 
-              report.append("")
+                      destination = output / "source" / path
+                      destination.parent.mkdir(
+                          parents=True,
+                          exist_ok=True
+                      )
+                      shutil.copy2(path, destination)
+
+          report.insert(
+              2,
+              f"Matched files: {len(matched)}"
+          )
 
           (output / "HC-AUDIT-REPORT.txt").write_text(
               "\n".join(report),
@@ -147,13 +159,16 @@ jobs:
           ) as archive:
               for file in output.rglob("*"):
                   if file.is_file():
-                      archive.write(file, file.relative_to(output))
+                      archive.write(
+                          file,
+                          file.relative_to(output)
+                      )
 
-          print("\n".join(report[:100]))
-          print("\nAudit ZIP created successfully.")
+          print("\n".join(report))
+          print("HC audit ZIP created.")
           PY
 
-      - name: Upload HC Audit ZIP
+      - name: Upload HC Audit
         uses: actions/upload-artifact@v4
         with:
           name: FalconVPN-HC-Audit
