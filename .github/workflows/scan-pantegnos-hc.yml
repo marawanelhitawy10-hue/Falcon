@@ -1,193 +1,166 @@
 name: FalconVPN Pantegnos HC Engine Audit
 
 on:
-workflow_dispatch:
+  workflow_dispatch:
 
 permissions:
-contents: read
+  contents: read
 
 jobs:
-inspect-pantegnos:
-runs-on: ubuntu-latest
+  inspect-pantegnos:
+    runs-on: ubuntu-latest
 
-steps:
-  - name: Checkout Falcon
-    uses: actions/checkout@v4
-    with:
-      ref: main
+    steps:
+      - name: Checkout Falcon
+        uses: actions/checkout@v4
+        with:
+          ref: main
 
-  - name: Prepare Audit
-    shell: bash
-    run: |
-      mkdir -p pantegnos-audit/source
-      echo "Audit started."
+      - name: Prepare Audit
+        run: mkdir -p pantegnos-audit/source
 
-  - name: Extract Falcon Source
-    shell: bash
-    run: |
-      set -e
+      - name: Extract Falcon Source
+        shell: bash
+        run: |
+          set -e
+          ZIP="FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
 
-      ZIP="FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
+          if [ ! -f "$ZIP" ]; then
+            echo "ZIP not found: $ZIP"
+            exit 1
+          fi
 
-      if [ ! -f "$ZIP" ]; then
-        echo "ZIP not found: $ZIP"
-        ls -lh *.zip || true
-        exit 1
-      fi
+          mkdir -p project-src
+          unzip -q "$ZIP" -d project-src
 
-      mkdir -p project-src
-      unzip -q "$ZIP" -d project-src
+      - name: Locate Pantegnos
+        shell: bash
+        run: |
+          set -e
+          PANTEGNOS="project-src/third_party/Pantegnos"
 
-      echo "Falcon source extracted."
+          if [ ! -f "$PANTEGNOS/go.mod" ]; then
+            echo "Pantegnos module not found"
+            exit 1
+          fi
 
-  - name: Locate Pantegnos
-    shell: bash
-    run: |
-      set -e
+          echo "PANTEGNOS_DIR=$PANTEGNOS" >> "$GITHUB_ENV"
 
-      PANTEGNOS="project-src/third_party/Pantegnos"
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.3"
+          cache: false
 
-      if [ ! -f "$PANTEGNOS/go.mod" ]; then
-        echo "Pantegnos Go module not found."
-        find project-src/third_party -maxdepth 5 -name go.mod -print
-        exit 1
-      fi
+      - name: Inspect HC Decoder Source
+        shell: bash
+        run: |
+          ROOT="$GITHUB_WORKSPACE/project-src/third_party/Pantegnos"
+          REPORT="$GITHUB_WORKSPACE/pantegnos-audit/PANTEGNOS-HC-REPORT.txt"
 
-      echo "PANTEGNOS_DIR=$PANTEGNOS" >> "$GITHUB_ENV"
+          {
+            echo "FALCONVPN PANTEGNOS HC AUDIT"
+            echo "============================"
+            echo ""
+            echo "Source files:"
+            find "$ROOT" -type f \
+              \( -name '*.go' -o -name '*.mod' -o -name '*.sum' -o -name '*.md' \) \
+              ! -name 'crypt5-keys.json' \
+              ! -name 'privatekey.json' \
+              ! -name 'secrets.json' \
+              -print
 
-      echo "Pantegnos module found."
-      cat "$PANTEGNOS/go.mod"
+            echo ""
+            echo "HC decoder matches:"
 
-  - name: Setup Go
-    uses: actions/setup-go@v6
-    with:
-      go-version: "1.26.3"
-      cache: false
+            grep -RInI -E \
+              --exclude='crypt5-keys.json' \
+              --exclude='privatekey.json' \
+              --exclude='secrets.json' \
+              --exclude-dir=.git \
+              --exclude-dir=vendor \
+              'http custom|hcdecryptor|hcx1|hccfg|decryptHTTPCustom|hcDecodeHCCFG|hcOpenHCCFG|v2rayConfig|slowdnsEnabled' \
+              "$ROOT" || true
+          } > "$REPORT"
 
-  - name: Inspect HC Decoder Source
-    shell: bash
-    run: |
-      set -e
+      - name: Test Pantegnos Go Engine
+        shell: bash
+        continue-on-error: true
+        run: |
+          cd "$PANTEGNOS_DIR"
+          REPORT="$GITHUB_WORKSPACE/pantegnos-audit/GO-TEST-REPORT.txt"
 
-      ROOT="$GITHUB_WORKSPACE/project-src/third_party/Pantegnos"
-      REPORT="$GITHUB_WORKSPACE/pantegnos-audit/PANTEGNOS-HC-REPORT.txt"
+          go version > "$REPORT" 2>&1
 
-      {
-        echo "FALCONVPN PANTEGNOS HC ENGINE AUDIT"
-        echo "==================================="
-        echo ""
-        echo "Source: $ROOT"
-        echo ""
-        echo "Relevant source files:"
-        find "$ROOT" \
-          -name .git -o -name node_modules -o -name vendor -o -name build -o -name dist -prune -o \
-          -type f -name '*.go' -o -name '*.mod' -o -name '*.sum' -o -name '*.md' \
-          ! -name 'crypt5-keys.json' \
-          ! -name 'privatekey.json' \
-          ! -name 'secrets.json' \
-          -print
-        echo ""
-        echo "HC decoder matches:"
-        grep -RInI -E \
-          --exclude='crypt5-keys.json' \
-          --exclude='privatekey.json' \
-          --exclude='secrets.json' \
-          --exclude-dir=.git \
-          --exclude-dir=node_modules \
-          --exclude-dir=vendor \
-          --exclude-dir=build \
-          --exclude-dir=dist \
-          'http custom|hcdecryptor|hcx1|hccfg|decryptHTTPCustom|hcDecodeHCCFG|hcOpenHCCFG|v2rayConfig|slowdnsEnabled' \
-          "$ROOT" || true
-      } > "$REPORT"
+          if go test ./internal/... >> "$REPORT" 2>&1; then
+            echo "GO TEST RESULT: PASS" >> "$REPORT"
+          else
+            echo "GO TEST RESULT: FAIL" >> "$REPORT"
+          fi
 
-      echo "HC source inspection completed."
+      - name: Build Pantegnos Browser WASM
+        shell: bash
+        continue-on-error: true
+        run: |
+          cd "$PANTEGNOS_DIR"
+          REPORT="$GITHUB_WORKSPACE/pantegnos-audit/WASM-BUILD-REPORT.txt"
 
-  - name: Test Pantegnos Go Engine
-    shell: bash
-    continue-on-error: true
-    run: |
-      cd "$PANTEGNOS_DIR"
+          mkdir -p web
 
-      REPORT="$GITHUB_WORKSPACE/pantegnos-audit/GO-TEST-REPORT.txt"
+          if GOOS=js GOARCH=wasm go build \
+            -trimpath \
+            -ldflags "-s -w" \
+            -o web/pantegnos.wasm \
+            ./cmd/wasm > "$REPORT" 2>&1; then
+            echo "WASM BUILD: PASS" >> "$REPORT"
+          else
+            echo "WASM BUILD: FAIL" >> "$REPORT"
+          fi
 
-      if go test ./internal/... > "$REPORT" 2>&1; then
-        echo "" >> "$REPORT"
-        echo "GO TEST RESULT: PASS" >> "$REPORT"
-      else
-        STATUS=$?
-        echo "" >> "$REPORT"
-        echo "GO TEST RESULT: FAIL ($STATUS)" >> "$REPORT"
-      fi
+          WASM_EXEC="$(go env GOROOT)/lib/wasm/wasm_exec.js"
 
-  - name: Build Pantegnos Browser WASM
-    shell: bash
-    continue-on-error: true
-    run: |
-      cd "$PANTEGNOS_DIR"
+          if [ -f "$WASM_EXEC" ]; then
+            cp "$WASM_EXEC" web/wasm_exec.js
+            echo "wasm_exec.js copied" >> "$REPORT"
+          else
+            echo "wasm_exec.js missing" >> "$REPORT"
+          fi
 
-      REPORT="$GITHUB_WORKSPACE/pantegnos-audit/WASM-BUILD-REPORT.txt"
+          if [ -s web/pantegnos.wasm ] && [ -s web/wasm_exec.js ]; then
+            echo "WASM OUTPUT: PASS" >> "$REPORT"
+          else
+            echo "WASM OUTPUT: FAIL" >> "$REPORT"
+          fi
 
-      mkdir -p web
+      - name: Run Engine Smoke Test
+        shell: bash
+        continue-on-error: true
+        run: |
+          cd "$PANTEGNOS_DIR"
+          REPORT="$GITHUB_WORKSPACE/pantegnos-audit/ENGINE-SMOKE-REPORT.txt"
 
-      if GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o web/pantegnos.wasm ./cmd/wasm > "$REPORT" 2>&1; then
-        echo "" >> "$REPORT"
-        echo "WASM COMPILATION: PASS" >> "$REPORT"
-      else
-        STATUS=$?
-        echo "" >> "$REPORT"
-        echo "WASM COMPILATION: FAIL ($STATUS)" >> "$REPORT"
-      fi
+          if [ ! -f tools/engine-smoke.mjs ]; then
+            echo "Engine smoke test not found" > "$REPORT"
+          elif [ ! -s web/pantegnos.wasm ]; then
+            echo "WASM file missing" > "$REPORT"
+          elif node tools/engine-smoke.mjs > "$REPORT" 2>&1; then
+            echo "ENGINE SMOKE: PASS" >> "$REPORT"
+          else
+            echo "ENGINE SMOKE: FAIL" >> "$REPORT"
+          fi
 
-      WASM_EXEC="$(go env GOROOT)/lib/wasm/wasm_exec.js"
+      - name: Package Audit
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p pantegnos-audit
+          cd pantegnos-audit
+          zip -qr "$GITHUB_WORKSPACE/FalconVPN-Pantegnos-HC-Audit.zip" .
 
-      if [ -f "$WASM_EXEC" ]; then
-        cp "$WASM_EXEC" web/wasm_exec.js
-        echo "wasm_exec.js copied." >> "$REPORT"
-      else
-        echo "wasm_exec.js not found at $WASM_EXEC" >> "$REPORT"
-      fi
-
-      if [ -s web/pantegnos.wasm ] && [ -s web/wasm_exec.js ]; then
-        echo "WASM OUTPUT: PASS" >> "$REPORT"
-        ls -lh web/pantegnos.wasm web/wasm_exec.js >> "$REPORT"
-      else
-        echo "WASM OUTPUT: FAIL - required files missing." >> "$REPORT"
-      fi
-
-  - name: Run Engine Smoke Test
-    shell: bash
-    continue-on-error: true
-    run: |
-      cd "$PANTEGNOS_DIR"
-
-      REPORT="$GITHUB_WORKSPACE/pantegnos-audit/ENGINE-SMOKE-REPORT.txt"
-
-      if [ ! -f tools/engine-smoke.mjs ]; then
-        echo "ERROR: tools/engine-smoke.mjs not found." > "$REPORT"
-      elif [ ! -s web/pantegnos.wasm ]; then
-        echo "ERROR: pantegnos.wasm missing or empty." > "$REPORT"
-      elif node tools/engine-smoke.mjs > "$REPORT" 2>&1; then
-        echo "" >> "$REPORT"
-        echo "ENGINE SMOKE RESULT: PASS" >> "$REPORT"
-      else
-        STATUS=$?
-        echo "" >> "$REPORT"
-        echo "ENGINE SMOKE RESULT: FAIL ($STATUS)" >> "$REPORT"
-      fi
-
-  - name: Package Audit
-    if: always()
-    shell: bash
-    run: |
-      mkdir -p pantegnos-audit
-      cd pantegnos-audit
-      zip -qr "$GITHUB_WORKSPACE/FalconVPN-Pantegnos-HC-Audit.zip" .
-
-  - name: Upload Pantegnos Audit
-    if: always()
-    uses: actions/upload-artifact@v4
-    with:
-      name: FalconVPN-Pantegnos-HC-Audit
-      path: FalconVPN-Pantegnos-HC-Audit.zip
-      retention-days: 7
+      - name: Upload Pantegnos Audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-Pantegnos-HC-Audit
+          path: FalconVPN-Pantegnos-HC-Audit.zip
+          retention-days: 7
