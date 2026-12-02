@@ -1,4 +1,4 @@
-name: Read Pantegnos Source Files
+name: Read Pantegnos Android Build Files
 
 on:
   workflow_dispatch:
@@ -14,55 +14,85 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract source ZIP
+      - name: Extract Pantegnos ZIP
         shell: bash
         run: |
           set -e
 
           ZIP=$(find . -type f \
-            -name '*HC-PROXY-FINGERPRINT-REPACKED.zip' \
+            -name 'FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip' \
             -print -quit)
 
           if [ -z "$ZIP" ]; then
-            echo "Source ZIP not found"
+            echo "ERROR: Source ZIP not found"
             exit 1
           fi
 
           mkdir extracted
+
           unzip -q "$ZIP" -d extracted
 
-          echo "ZIP found: $ZIP"
+          echo "ZIP extracted successfully"
 
-      - name: Read Go and Android files
+      - name: Find and read Pantegnos files
         shell: bash
         run: |
           set -e
 
           mkdir -p output
 
-          GO_FILE=$(find extracted -path '*/third_party/Pantegnos/go.mod' -print -quit)
-          ANDROID_FILE=$(find extracted -path '*/third_party/Pantegnos/android/build.gradle.kts' -print -quit)
+          GO_FILE=$(find extracted \
+            -path '*/third_party/Pantegnos/go.mod' \
+            -print -quit)
+
+          ROOT_GRADLE=$(find extracted \
+            -path '*/third_party/Pantegnos/android/build.gradle.kts' \
+            -print -quit)
+
+          APP_GRADLE=$(find extracted \
+            -path '*/third_party/Pantegnos/android/app/build.gradle.kts' \
+            -print -quit)
 
           if [ -z "$GO_FILE" ]; then
-            echo "go.mod not found"
+            echo "ERROR: go.mod not found"
             exit 1
           fi
 
-          if [ -z "$ANDROID_FILE" ]; then
-            echo "Android Gradle file not found"
+          if [ -z "$ROOT_GRADLE" ]; then
+            echo "ERROR: Android root build.gradle.kts not found"
+            exit 1
+          fi
+
+          if [ -z "$APP_GRADLE" ]; then
+            echo "ERROR: Android app build.gradle.kts not found"
             exit 1
           fi
 
           {
-            echo "========== PANTEGNOS GO.MOD =========="
+            echo "======================================"
+            echo "PANTEGNOS GO.MOD"
+            echo "======================================"
             cat "$GO_FILE"
+
             echo
-            echo "========== PANTEGNOS ANDROID BUILD.GRADLE.KTS =========="
-            cat "$ANDROID_FILE"
-          } > output/PANTEGNOS-BUILD-REPORT.txt
+            echo "======================================"
+            echo "PANTEGNOS ANDROID ROOT BUILD.GRADLE.KTS"
+            echo "======================================"
+            cat "$ROOT_GRADLE"
+
+            echo
+            echo "======================================"
+            echo "PANTEGNOS ANDROID APP BUILD.GRADLE.KTS"
+            echo "======================================"
+            cat "$APP_GRADLE"
+
+          } > output/PANTEGNOS-ANDROID-BUILD-REPORT.txt
+
+          echo "Report generated successfully"
 
       - name: Upload report
         uses: actions/upload-artifact@v4
         with:
-          name: Pantegnos-Build-Report
-          path: output/PANTEGNOS-BUILD-REPORT.txt
+          name: Pantegnos-Android-Build-Report
+          path: output/PANTEGNOS-ANDROID-BUILD-REPORT.txt
+          if-no-files-found: error
