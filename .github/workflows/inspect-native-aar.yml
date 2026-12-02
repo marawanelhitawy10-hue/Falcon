@@ -1,0 +1,80 @@
+name: FalconVPN Native AAR Inspector
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Successful Native AAR workflow run ID"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  inspect:
+    name: Inspect Pantegnos AAR
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Native AAR artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: FalconVPN-HC-Android-Native-Proof
+          path: downloaded
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.run_id }}
+          repository: ${{ github.repository }}
+
+      - name: Locate and inspect AAR
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p inspection
+
+          AAR=$(find downloaded -name "pantegnos-native.aar" -type f | head -n 1)
+
+          if [ -z "$AAR" ]; then
+            echo "ERROR: pantegnos-native.aar not found"
+            find downloaded -type f
+            exit 1
+          fi
+
+          echo "AAR found: $AAR"
+
+          unzip -o "$AAR" -d inspection/aar
+
+          if [ ! -f inspection/aar/classes.jar ]; then
+            echo "ERROR: classes.jar not found"
+            exit 1
+          fi
+
+          echo "===== ALL JAVA CLASSES =====" > inspection/NATIVE-CLASS-REPORT.txt
+          jar tf inspection/aar/classes.jar >> inspection/NATIVE-CLASS-REPORT.txt
+
+          echo "" >> inspection/NATIVE-CLASS-REPORT.txt
+          echo "===== MOBILEBRIDGE CLASS =====" >> inspection/NATIVE-CLASS-REPORT.txt
+
+          javap -classpath inspection/aar/classes.jar -public mobilebridge.Mobilebridge \
+            >> inspection/NATIVE-CLASS-REPORT.txt 2>&1 || true
+
+          echo "" >> inspection/NATIVE-CLASS-REPORT.txt
+          echo "===== GO SEQ CLASS =====" >> inspection/NATIVE-CLASS-REPORT.txt
+
+          javap -classpath inspection/aar/classes.jar -public go.Seq \
+            >> inspection/NATIVE-CLASS-REPORT.txt 2>&1 || true
+
+          echo "INSPECTION COMPLETE" > inspection/INSPECTION-STATUS.txt
+
+          cat inspection/NATIVE-CLASS-REPORT.txt
+
+      - name: Upload inspection report
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-Native-AAR-Inspection
+          path: |
+            inspection/NATIVE-CLASS-REPORT.txt
+            inspection/INSPECTION-STATUS.txt
+          if-no-files-found: error
