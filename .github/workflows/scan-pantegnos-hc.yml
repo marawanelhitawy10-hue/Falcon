@@ -197,6 +197,37 @@ jobs:
             go test ./internal/...
           } 2>&1 | tee "$GITHUB_WORKSPACE/pantegnos-audit/GO-TEST-REPORT.txt"
 
+      - name: Build Pantegnos Browser WASM
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$PANTEGNOS_DIR"
+
+          {
+            echo "PANTEGNOS WASM BUILD"
+            echo "===================="
+            echo ""
+
+            mkdir -p web
+
+            GOOS=js GOARCH=wasm go build \
+              -trimpath \
+              -ldflags "-s -w" \
+              -o web/pantegnos.wasm \
+              ./cmd/wasm
+
+            cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" web/
+
+            test -s web/pantegnos.wasm
+            test -s web/wasm_exec.js
+
+            echo ""
+            echo "WASM BUILD SUCCESS"
+            ls -lh web/pantegnos.wasm web/wasm_exec.js
+
+          } 2>&1 | tee "$GITHUB_WORKSPACE/pantegnos-audit/WASM-BUILD-REPORT.txt"
+
       - name: Run Engine Smoke Test
         shell: bash
         continue-on-error: true
@@ -208,20 +239,4 @@ jobs:
               2>&1 | tee "$GITHUB_WORKSPACE/pantegnos-audit/ENGINE-SMOKE-REPORT.txt"
           else
             echo "Engine smoke test not found." \
-              > "$GITHUB_WORKSPACE/pantegnos-audit/ENGINE-SMOKE-REPORT.txt"
-          fi
-
-      - name: Package Audit
-        if: always()
-        shell: bash
-        run: |
-          cd pantegnos-audit
-          zip -qr "$GITHUB_WORKSPACE/FalconVPN-Pantegnos-HC-Audit.zip" .
-
-      - name: Upload Pantegnos Audit
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: FalconVPN-Pantegnos-HC-Audit
-          path: FalconVPN-Pantegnos-HC-Audit.zip
-          retention-days: 7
+              > "$GITHUB_WORKSPACE/pantegnos-audit/ENGINE-SM
