@@ -1,0 +1,161 @@
+name: FalconVPN HC Engine Source Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout HC Source
+        uses: actions/checkout@v4
+        with:
+          ref: hc-engine-source
+
+      - name: Scan HC Engine
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import os
+          import re
+          import shutil
+          import zipfile
+          from pathlib import Path
+
+          root = Path(".")
+          output = Path("hc-audit")
+          output.mkdir(exist_ok=True)
+
+          extensions = {
+              ".kt", ".java", ".kts", ".gradle",
+              ".cpp", ".c", ".h", ".hpp",
+              ".xml", ".json", ".pro"
+          }
+
+          keywords = [
+              "HcrNativeCodec",
+              "ProfileDatabase",
+              "CustomVpnService",
+              "LiteVpnNative",
+              "connectionMode",
+              "slowdnsEnabled",
+              "cloudconfig",
+              "unlockUserAndPass",
+              "v2rayEnabled",
+              "sing-box",
+              "libbox",
+              "Proxy"
+          ]
+
+          ignored = {
+              ".git", ".gradle", "build",
+              ".idea", "node_modules"
+          }
+
+          matched = []
+          report = []
+
+          for current, dirs, files in os.walk(root):
+              dirs[:] = [d for d in dirs if d not in ignored]
+
+              for filename in files:
+                  path = Path(current) / filename
+
+                  if path.suffix.lower() not in extensions:
+                      continue
+
+                  try:
+                      content = path.read_text(
+                          encoding="utf-8",
+                          errors="ignore"
+                      )
+                  except Exception:
+                      continue
+
+                  found = [
+                      word for word in keywords
+                      if re.search(
+                          re.escape(word),
+                          content,
+                          re.IGNORECASE
+                      )
+                  ]
+
+                  important_name = any(
+                      name.lower() in filename.lower()
+                      for name in [
+                          "HcrNativeCodec",
+                          "ProfileDatabase",
+                          "CustomVpnService",
+                          "LiteVpnNative"
+                      ]
+                  )
+
+                  if found or important_name:
+                      matched.append((path, found))
+
+          report.append("FALCONVPN HC ENGINE AUDIT")
+          report.append("=" * 45)
+          report.append(f"Matched files: {len(matched)}")
+          report.append("")
+
+          for path, found in matched:
+              report.append(f"FILE: {path}")
+              report.append(
+                  "MATCHES: " + ", ".join(found)
+              )
+
+              destination = output / "source" / path
+              destination.parent.mkdir(
+                  parents=True,
+                  exist_ok=True
+              )
+              shutil.copy2(path, destination)
+
+              try:
+                  lines = path.read_text(
+                      encoding="utf-8",
+                      errors="ignore"
+                  ).splitlines()
+
+                  for number, line in enumerate(lines, 1):
+                      if any(
+                          word.lower() in line.lower()
+                          for word in keywords
+                      ):
+                          report.append(
+                              f"  {number}: {line[:250]}"
+                          )
+              except Exception:
+                  pass
+
+              report.append("")
+
+          (output / "HC-AUDIT-REPORT.txt").write_text(
+              "\n".join(report),
+              encoding="utf-8"
+          )
+
+          with zipfile.ZipFile(
+              "FalconVPN-HC-Audit.zip",
+              "w",
+              zipfile.ZIP_DEFLATED
+          ) as archive:
+              for file in output.rglob("*"):
+                  if file.is_file():
+                      archive.write(file, file.relative_to(output))
+
+          print("\n".join(report[:100]))
+          print("\nAudit ZIP created successfully.")
+          PY
+
+      - name: Upload HC Audit ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-HC-Audit
+          path: FalconVPN-HC-Audit.zip
+          retention-days: 7
