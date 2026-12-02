@@ -2,6 +2,9 @@ name: FalconVPN Pantegnos Native AAR
 
 on:
 workflow_dispatch:
+push:
+paths:
+- '.github/workflows/build-pantegnos-native.yml'
 
 permissions:
 contents: read
@@ -29,23 +32,17 @@ steps:
     shell: bash
     run: |
       set -e
-
-      ZIP=$(find . -type f \
-        -name 'FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip' \
-        -print -quit)
+      ZIP=$(find . -type f -name 'FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip' -print -quit)
 
       if [ -z "$ZIP" ]; then
-        echo "ERROR: FalconVPN source ZIP not found"
+        echo "ERROR: Source ZIP not found"
         exit 1
       fi
 
       mkdir -p extracted
-
       unzip -q "$ZIP" -d extracted
 
-      GO_MOD=$(find extracted -type f \
-        -path '*/third_party/Pantegnos/go.mod' \
-        -print -quit)
+      GO_MOD=$(find extracted -type f -path '*/third_party/Pantegnos/go.mod' -print -quit)
 
       if [ -z "$GO_MOD" ]; then
         echo "ERROR: Pantegnos go.mod not found"
@@ -53,18 +50,14 @@ steps:
       fi
 
       PANTE_DIR="${GO_MOD%/go.mod}"
-
       echo "PANTE_DIR=$PANTE_DIR" >> "$GITHUB_ENV"
-
-      echo "Pantegnos source located successfully"
+      echo "Pantegnos located: $PANTE_DIR"
 
   - name: Create Android Native Bridge
     shell: bash
     run: |
       set -e
-
       cd "$PANTE_DIR"
-
       mkdir -p mobilebridge
 
       cat > mobilebridge/bridge.go <<'EOF'
@@ -72,57 +65,42 @@ steps:
 
       import (
           "encoding/json"
-
           "Pantegnos/internal/mobile"
       )
 
-      // InspectJSON identifies the configuration format.
       func InspectJSON(name string, data []byte) string {
           result := (mobile.Engine{}).Inspect(name, data)
-
           output, err := json.Marshal(result)
           if err != nil {
               return `{"error":"inspection serialization failed"}`
           }
-
           return string(output)
       }
 
-      // DecryptJSON decrypts supported configuration files.
       func DecryptJSON(name string, data []byte, password string) string {
           result := (mobile.Engine{}).Decrypt(name, data, password)
-
           output, err := json.Marshal(result)
           if err != nil {
               return `{"error":"decryption serialization failed"}`
           }
-
           return string(output)
       }
       EOF
-
-      echo "Native bridge source created"
 
   - name: Install gomobile
     shell: bash
     run: |
       set -e
-
       go install golang.org/x/mobile/cmd/gomobile@latest
-
       echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-      export PATH="$(go env GOPATH)/bin:$PATH"
-
-      gomobile version
 
   - name: Initialize Android Native Toolchain
     shell: bash
     run: |
       set -e
-
-      export ANDROID_HOME="$ANDROID_SDK_ROOT"
-      export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+      export PATH="$(go env GOPATH)/bin:$PATH"
+      export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+      export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
 
       echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
       echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
@@ -133,27 +111,21 @@ steps:
     shell: bash
     run: |
       set -e
-
       cd "$PANTE_DIR"
-
       go mod download
-
       go test ./internal/...
 
   - name: Build Android AAR
-    id: aar
     shell: bash
     run: |
       mkdir -p output
-
       cd "$PANTE_DIR"
 
       export PATH="$(go env GOPATH)/bin:$PATH"
-      export ANDROID_HOME="$ANDROID_SDK_ROOT"
-      export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+      export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+      export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
 
       set +e
-
       gomobile bind \
         -v \
         -target=android/arm64 \
@@ -163,9 +135,7 @@ steps:
         > "$GITHUB_WORKSPACE/output/NATIVE-BUILD-LOG.txt" 2>&1
 
       RESULT=$?
-
       echo "$RESULT" > "$GITHUB_WORKSPACE/output/BUILD-EXIT-CODE.txt"
-
       cat "$GITHUB_WORKSPACE/output/NATIVE-BUILD-LOG.txt"
 
       if [ "$RESULT" -eq 0 ]; then
@@ -181,14 +151,14 @@ steps:
     with:
       name: FalconVPN-HC-Android-Native-Proof
       path: output/
-      if-no-files-found: error
+      if-no-files-found: warn
 
   - name: Verify Build Result
     if: always()
     shell: bash
     run: |
       if [ ! -f output/BUILD-EXIT-CODE.txt ]; then
-        echo "Native build did not reach the compilation stage"
+        echo "Native build did not reach compilation"
         exit 1
       fi
 
