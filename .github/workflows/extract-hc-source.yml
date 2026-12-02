@@ -1,0 +1,51 @@
+name: Extract FalconVPN HC Source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Locate and Test ZIP
+        run: |
+          ZIP="FalconVPN-v0.31.21-ROOT-FIX-RETRY.zip"
+
+          if [ ! -f "$ZIP" ]; then
+            echo "ERROR: Project ZIP not found"
+            ls -lah
+            exit 1
+          fi
+
+          unzip -t "$ZIP"
+
+      - name: Create Source Branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b hc-engine-source
+
+      - name: Extract Project Source
+        run: |
+          mkdir -p source
+          unzip -q "FalconVPN-v0.31.21-ROOT-FIX-RETRY.zip" -d source
+          echo "Extracted files:"
+          find source -type f | head -100
+          echo "Total files:"
+          find source -type f | wc -l
+
+      - name: Save Extracted Source
+        run: |
+          git add source
+          git commit -m "Extract FalconVPN source for HC engine development"
+          git push origin hc-engine-source
