@@ -92,7 +92,9 @@ jobs:
             FETCH_SCRIPT="$(find "$PROJECT_DIR" "$GITHUB_WORKSPACE" -type f -name 'fetch_libbox.sh' -not -path '*/.git/*' -print -quit 2>/dev/null || true)"
             if [ -n "$FETCH_SCRIPT" ]; then
               echo "Found libbox fetch script: $FETCH_SCRIPT"
-              (cd "$(dirname "$FETCH_SCRIPT")" && bash "$(basename "$FETCH_SCRIPT")")
+              # Run it from the extracted project root: the script reads libbox.sha256
+              # using a project-root-relative path.
+              (cd "$PROJECT_DIR" && bash "$FETCH_SCRIPT")
             else
               echo "::error::No libbox.aar was bundled in the ZIP and fetch_libbox.sh was not found."
               echo "Project libbox-related files:"
