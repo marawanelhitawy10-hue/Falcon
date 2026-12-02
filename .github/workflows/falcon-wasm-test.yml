@@ -1,0 +1,137 @@
+name: FalconVPN HC WASM Test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
+      - ".github/workflows/falcon-wasm-test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build APK using Pantegnos WASM (no native AAR)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate and extract FalconVPN project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE="FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
+          test -f "$ZIP_FILE" || {
+            echo "::error::Project ZIP not found at repository root: $ZIP_FILE"
+            echo "Files in repository root:"
+            ls -la
+            exit 1
+          }
+          mkdir -p work
+          unzip -q "$ZIP_FILE" -d work
+          PROJECT_DIR="$(find work -type f -path '*/app/build.gradle.kts' -printf '%h\n' | head -n 1 | sed 's#/app$##')"
+          test -n "$PROJECT_DIR" || {
+            echo "::error::Could not find the extracted Android project (app/build.gradle.kts)."
+            find work -maxdepth 4 -type f | head -n 100
+            exit 1
+          }
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Extracted project: $PROJECT_DIR"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Go for Pantegnos WASM build
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: false
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Confirm native Pantegnos AAR is not included
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -R -n --include='*.gradle' --include='*.gradle.kts' 'pantegnos-native.aar' app 2>/dev/null; then
+            echo "::error::The project still declares pantegnos-native.aar. Remove that dependency from the ZIP project."
+            exit 1
+          fi
+          if [ -f app/libs/pantegnos-native.aar ]; then
+            echo "::error::pantegnos-native.aar is present in app/libs and must not be packaged beside libbox.aar."
+            exit 1
+          fi
+          test -f app/libs/libbox.aar || {
+            echo "::error::app/libs/libbox.aar is missing."
+            exit 1
+          }
+          echo "Only libbox AAR will be used for the native VPN engine."
+
+      - name: Fetch libbox
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/fetch_libbox.sh
+
+      - name: Build and verify debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon --stacktrace \
+              :app:assembleDebug \
+              :app:verifyDebugApkContents \
+              -PfalconAbis=arm64-v8a
+          else
+            gradle --no-daemon --stacktrace \
+              :app:assembleDebug \
+              :app:verifyDebugApkContents \
+              -PfalconAbis=arm64-v8a
+          fi
+
+      - name: Confirm APK output
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK" || {
+            echo "::error::Debug APK was not generated at $APK"
+            find app/build/outputs -maxdepth 5 -type f 2>/dev/null || true
+            exit 1
+          }
+          echo "APK generated successfully:"
+          ls -lh "$APK"
+          if unzip -l "$APK" | grep -q 'lib/arm64-v8a/libgojni.so'; then
+            echo "Go native library is present (from libbox)."
+          else
+            echo "::warning::No libgojni.so found in APK; review the libbox packaging if the VPN engine requires it."
+          fi
+          if unzip -l "$APK" | grep -q 'assets/vendor/pantegnos/pantegnos.wasm'; then
+            echo "Pantegnos WASM asset is present."
+          else
+            echo "::error::Pantegnos WASM asset is missing from the APK."
+            exit 1
+          fi
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-HC-WASM-Test-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
