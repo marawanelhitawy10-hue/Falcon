@@ -1,0 +1,141 @@
+name: FalconVPN Integrate Pantegnos Native
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Successful Native AAR workflow run ID"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  integrate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Native AAR
+        uses: actions/download-artifact@v4
+        with:
+          name: FalconVPN-HC-Android-Native-Proof
+          path: native-artifact
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.run_id }}
+          repository: ${{ github.repository }}
+
+      - name: Integrate AAR into project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p output
+
+          python3 - <<'PY'
+          import zipfile
+          import glob
+          import os
+          import sys
+
+          project_files = glob.glob(
+              "**/FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip",
+              recursive=True
+          )
+
+          aar_files = glob.glob(
+              "native-artifact/**/pantegnos-native.aar",
+              recursive=True
+          )
+
+          if not project_files:
+              sys.exit("ERROR: Project ZIP not found")
+
+          if not aar_files:
+              sys.exit("ERROR: Native AAR not found")
+
+          project_zip = project_files[0]
+          aar_file = aar_files[0]
+
+          output_zip = (
+              "output/FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
+          )
+
+          with zipfile.ZipFile(project_zip, "r") as src:
+
+              gradle_files = [
+                  n for n in src.namelist()
+                  if n.replace("\\", "/").endswith(
+                      "app/build.gradle.kts"
+                  )
+              ]
+
+              if not gradle_files:
+                  sys.exit("ERROR: app/build.gradle.kts not found")
+
+              gradle_path = gradle_files[0]
+              normalized = gradle_path.replace("\\", "/")
+              prefix = normalized[:-len("app/build.gradle.kts")]
+
+              aar_path = prefix + "app/libs/pantegnos-native.aar"
+
+              gradle = src.read(gradle_path).decode("utf-8")
+
+              dependency = 'implementation(files("libs/pantegnos-native.aar"))'
+
+              if dependency not in gradle:
+                  original = 'implementation(files("libs/libbox.aar"))'
+
+                  if original not in gradle:
+                      sys.exit("ERROR: libbox dependency not found")
+
+                  gradle = gradle.replace(
+                      original,
+                      original + "\n    " + dependency,
+                      1
+                  )
+
+              aar_data = open(aar_file, "rb").read()
+
+              with zipfile.ZipFile(output_zip, "w",
+                                   compression=zipfile.ZIP_DEFLATED) as dst:
+
+                  for item in src.infolist():
+                      if item.filename == aar_path:
+                          continue
+
+                      data = src.read(item.filename)
+
+                      if item.filename == gradle_path:
+                          data = gradle.encode("utf-8")
+
+                      dst.writestr(item, data)
+
+                  dst.writestr(aar_path, aar_data)
+
+          with zipfile.ZipFile(output_zip, "r") as result:
+              names = result.namelist()
+
+              assert aar_path in names, "AAR missing from output ZIP"
+
+              updated_gradle = result.read(gradle_path).decode("utf-8")
+
+              assert dependency in updated_gradle, \
+                  "Native dependency missing from Gradle"
+
+          print("INTEGRATION SUCCESS")
+          print("Project:", output_zip)
+          print("AAR:", aar_path)
+          print("Gradle dependency added successfully")
+          PY
+
+      - name: Upload integrated project ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-Native-Integrated-ZIP
+          path: output/FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip
+          if-no-files-found: error
