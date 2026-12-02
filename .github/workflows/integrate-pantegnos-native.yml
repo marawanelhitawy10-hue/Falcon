@@ -39,8 +39,8 @@ jobs:
           python3 - <<'PY'
           import zipfile
           import glob
-          import os
           import sys
+          import os
 
           project_files = glob.glob(
               "**/FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip",
@@ -62,7 +62,7 @@ jobs:
           aar_file = aar_files[0]
 
           output_zip = (
-              "output/FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
+              "output/FalconVPN-Native-Integrated.zip"
           )
 
           with zipfile.ZipFile(project_zip, "r") as src:
@@ -99,10 +99,10 @@ jobs:
                       1
                   )
 
-              aar_data = open(aar_file, "rb").read()
-
-              with zipfile.ZipFile(output_zip, "w",
-                                   compression=zipfile.ZIP_DEFLATED) as dst:
+              with zipfile.ZipFile(
+                  output_zip, "w",
+                  compression=zipfile.ZIP_DEFLATED
+              ) as dst:
 
                   for item in src.infolist():
                       if item.filename == aar_path:
@@ -115,21 +115,23 @@ jobs:
 
                       dst.writestr(item, data)
 
-                  dst.writestr(aar_path, aar_data)
+                  with open(aar_file, "rb") as f:
+                      dst.writestr(aar_path, f.read())
 
           with zipfile.ZipFile(output_zip, "r") as result:
               names = result.namelist()
 
-              assert aar_path in names, "AAR missing from output ZIP"
+              if aar_path not in names:
+                  sys.exit("ERROR: AAR missing from output ZIP")
 
               updated_gradle = result.read(gradle_path).decode("utf-8")
 
-              assert dependency in updated_gradle, \
-                  "Native dependency missing from Gradle"
+              if dependency not in updated_gradle:
+                  sys.exit("ERROR: Native dependency missing")
 
           print("INTEGRATION SUCCESS")
-          print("Project:", output_zip)
-          print("AAR:", aar_path)
+          print("Output:", output_zip)
+          print("AAR path:", aar_path)
           print("Gradle dependency added successfully")
           PY
 
@@ -137,5 +139,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: FalconVPN-Native-Integrated-ZIP
-          path: output/FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip
+          path: output/FalconVPN-Native-Integrated.zip
           if-no-files-found: error
