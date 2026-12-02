@@ -1,131 +1,209 @@
 name: FalconVPN Pantegnos Native AAR
 
 on:
-  workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - '.github/workflows/build-pantegnos-native.yml'
+workflow_dispatch:
+push:
+branches:
+- main
+paths:
+- '.github/workflows/build-pantegnos-native.yml'
 
 permissions:
-  contents: read
+contents: read
 
 jobs:
-  build-native:
-    runs-on: ubuntu-latest
+build-native:
+runs-on: ubuntu-latest
 
-    steps:
-      - name: Checkout FalconVPN
-        uses: actions/checkout@v4
+steps:
+  - name: Checkout FalconVPN
+    uses: actions/checkout@v4
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache: false
+  - name: Setup Go
+    uses: actions/setup-go@v5
+    with:
+      go-version: '1.26.3'
+      cache: false
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'ndk;27.2.12479018'
+  - name: Setup Android SDK
+    uses: android-actions/setup-android@v3
+    with:
+      packages: 'ndk;27.2.12479018'
 
-      - name: Locate Pantegnos
-        shell: bash
-        run: |
-          set -e
-          ZIP=$(find . -type f -name 'FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip' -print -quit)
-          test -n "$ZIP" || { echo "ZIP NOT FOUND"; exit 1; }
+  - name: Locate Pantegnos
+    shell: bash
+    run: |
+      set -e
 
-          mkdir -p extracted
-          unzip -q "$ZIP" -d extracted
+      ZIP=$(find . -type f -name 'FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip' -print -quit)
 
-          GO_MOD=$(find extracted -type f -path '*/third_party/Pantegnos/go.mod' -print -quit)
-          test -n "$GO_MOD" || { echo "PANTEGNOS NOT FOUND"; exit 1; }
+      if [ -z "$ZIP" ]; then
+        echo "ERROR: Source ZIP not found"
+        exit 1
+      fi
 
-          PANTE_DIR="${GO_MOD%/go.mod}"
-          echo "PANTE_DIR=$PANTE_DIR" >> "$GITHUB_ENV"
+      mkdir -p extracted
+      unzip -q "$ZIP" -d extracted
 
-      - name: Create Native Bridge
-        shell: bash
-        run: |
-          set -e
-          cd "$PANTE_DIR"
-          mkdir -p mobilebridge
+      GO_MOD=$(find extracted -type f -path '*/third_party/Pantegnos/go.mod' -print -quit)
 
-          cat > mobilebridge/bridge.go <<'EOF'
-          package mobilebridge
+      if [ -z "$GO_MOD" ]; then
+        echo "ERROR: Pantegnos go.mod not found"
+        exit 1
+      fi
 
-          import (
-              "encoding/json"
-              "Pantegnos/internal/mobile"
-          )
+      PANTE_DIR="${GO_MOD%/go.mod}"
+      echo "PANTE_DIR=$PANTE_DIR" >> "$GITHUB_ENV"
 
-          func InspectJSON(name string, data []byte) string {
-              result := (mobile.Engine{}).Inspect(name, data)
-              output, err := json.Marshal(result)
-              if err != nil {
-                  return `{"error":"inspection serialization failed"}`
-              }
-              return string(output)
+      echo "Pantegnos found: $PANTE_DIR"
+
+  - name: Create Native Bridge
+    shell: bash
+    run: |
+      set -e
+      cd "$PANTE_DIR"
+
+      mkdir -p mobilebridge
+
+      cat > mobilebridge/bridge.go <<'EOF'
+      package mobilebridge
+
+      import (
+          "encoding/json"
+          "Pantegnos/internal/mobile"
+      )
+
+      func InspectJSON(name string, data []byte) string {
+          result := (mobile.Engine{}).Inspect(name, data)
+
+          output, err := json.Marshal(result)
+          if err != nil {
+              return `{"error":"inspection serialization failed"}`
           }
 
-          func DecryptJSON(name string, data []byte, password string) string {
-              result := (mobile.Engine{}).Decrypt(name, data, password)
-              output, err := json.Marshal(result)
-              if err != nil {
-                  return `{"error":"decryption serialization failed"}`
-              }
-              return string(output)
+          return string(output)
+      }
+
+      func DecryptJSON(name string, data []byte, password string) string {
+          result := (mobile.Engine{}).Decrypt(name, data, password)
+
+          output, err := json.Marshal(result)
+          if err != nil {
+              return `{"error":"decryption serialization failed"}`
           }
-          EOF
 
-      - name: Install gomobile
-        run: |
-          set -e
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          return string(output)
+      }
+      EOF
 
-      - name: Initialize gomobile
-        run: |
-          set -e
-          export PATH="$(go env GOPATH)/bin:$PATH"
-          export ANDROID_HOME="$ANDROID_SDK_ROOT"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-          gomobile init
+  - name: Add gomobile Dependencies
+    shell: bash
+    run: |
+      set -e
+      cd "$PANTE_DIR"
 
-      - name: Test Go Engine
-        run: |
-          set -e
-          cd "$PANTE_DIR"
-          go mod download
-          go test ./internal/...
+      echo "Adding gobind tool dependency..."
+      go get -tool golang.org/x/mobile/cmd/gobind
 
-      - name: Build Native AAR
-        shell: bash
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/output"
-          cd "$PANTE_DIR"
+      echo "Downloading Go dependencies..."
+      go mod download
 
-          export PATH="$(go env GOPATH)/bin:$PATH"
-          export ANDROID_HOME="$ANDROID_SDK_ROOT"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+      echo "Checking module dependencies..."
+      go list -m golang.org/x/mobile
 
-          gomobile bind \
-            -v \
-            -target=android/arm64 \
-            -androidapi=26 \
-            -o "$GITHUB_WORKSPACE/output/pantegnos-native.aar" \
-            ./mobilebridge
+  - name: Install gomobile
+    shell: bash
+    run: |
+      set -e
 
-      - name: Verify AAR
-        run: |
-          test -s output/pantegnos-native.aar
-          ls -lh output/pantegnos-native.aar
+      go install golang.org/x/mobile/cmd/gomobile@latest
 
-      - name: Upload Native AAR
-        uses: actions/upload-artifact@v4
-        with:
-          name: FalconVPN-HC-Android-Native-Proof
-          path: output/pantegnos-native.aar
-          if-no-files-found: error
+      echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+  - name: Initialize Android Toolchain
+    shell: bash
+    run: |
+      set -e
+
+      export PATH="$(go env GOPATH)/bin:$PATH"
+      export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+      export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+
+      echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+      echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+
+      gomobile init
+
+  - name: Test Pantegnos Go Engine
+    shell: bash
+    run: |
+      set -e
+      cd "$PANTE_DIR"
+
+      echo "Running Pantegnos tests..."
+      go test ./internal/...
+
+  - name: Build Native AAR
+    shell: bash
+    run: |
+      mkdir -p "$GITHUB_WORKSPACE/output"
+      cd "$PANTE_DIR"
+
+      export PATH="$(go env GOPATH)/bin:$PATH"
+      export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+      export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+
+      set +e
+
+      gomobile bind \
+        -v \
+        -target=android/arm64 \
+        -androidapi=26 \
+        -o "$GITHUB_WORKSPACE/output/pantegnos-native.aar" \
+        ./mobilebridge \
+        > "$GITHUB_WORKSPACE/output/NATIVE-BUILD-LOG.txt" 2>&1
+
+      RESULT=$?
+
+      echo "$RESULT" > "$GITHUB_WORKSPACE/output/BUILD-EXIT-CODE.txt"
+
+      cat "$GITHUB_WORKSPACE/output/NATIVE-BUILD-LOG.txt"
+
+      if [ "$RESULT" -eq 0 ]; then
+        echo "AAR BUILD: PASS"
+        ls -lh "$GITHUB_WORKSPACE/output/pantegnos-native.aar"
+      else
+        echo "AAR BUILD: FAILED"
+      fi
+
+  - name: Upload Native Build Reports
+    if: always()
+    uses: actions/upload-artifact@v4
+    with:
+      name: FalconVPN-HC-Android-Native-Proof
+      path: output/
+      if-no-files-found: warn
+
+  - name: Verify Native AAR
+    if: always()
+    shell: bash
+    run: |
+      if [ ! -f output/BUILD-EXIT-CODE.txt ]; then
+        echo "ERROR: Native build did not reach compilation"
+        exit 1
+      fi
+
+      RESULT=$(cat output/BUILD-EXIT-CODE.txt)
+
+      if [ "$RESULT" != "0" ]; then
+        echo "ERROR: Native AAR build failed"
+        exit 1
+      fi
+
+      if [ ! -s output/pantegnos-native.aar ]; then
+        echo "ERROR: AAR file is missing or empty"
+        exit 1
+      fi
+
+      echo "SUCCESS: Pantegnos Native AAR built successfully"
+      ls -lh output/pantegnos-native.aar
