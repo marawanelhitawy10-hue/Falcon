@@ -14,9 +14,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Print app Gradle
+      - name: Extract and print app Gradle
         shell: bash
         run: |
+          set -e
+          mkdir -p extracted
+
           python3 - <<'PY'
           import zipfile
           import glob
@@ -39,13 +42,24 @@ jobs:
 
               if not matches:
                   print("ERROR: app/build.gradle.kts NOT FOUND")
-                  print("\nZIP CONTENTS:")
                   for n in z.namelist():
                       if "build.gradle" in n:
                           print(n)
                   sys.exit(1)
 
+              content = z.read(matches[0]).decode("utf-8")
+
+              with open("extracted/app-build-gradle.txt", "w") as f:
+                  f.write(content)
+
               print("========== APP BUILD GRADLE START ==========")
-              print(z.read(matches[0]).decode("utf-8"))
+              print(content)
               print("========== APP BUILD GRADLE END ==========")
           PY
+
+      - name: Upload readable text file
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-App-Gradle-TXT
+          path: extracted/app-build-gradle.txt
+          if-no-files-found: error
