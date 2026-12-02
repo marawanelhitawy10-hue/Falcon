@@ -1,0 +1,83 @@
+name: FalconVPN Integration Source Extractor
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract project
+        shell: bash
+        run: |
+          set -e
+
+          ZIP="FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
+
+          mkdir -p extracted source-audit
+
+          unzip -q "$ZIP" -d extracted
+
+          echo "Project extracted successfully"
+
+      - name: Collect integration sources
+        shell: bash
+        run: |
+          set -e
+
+          ROOT="$GITHUB_WORKSPACE/extracted"
+          OUT="$GITHUB_WORKSPACE/source-audit"
+
+          NAMES=(
+            MainActivity.kt
+            ConfigFileInspector.kt
+            FalconVpnService.kt
+            SingBoxConfig.kt
+            ServiceProfiles.kt
+            SecureProfileStore.kt
+            http_custom.go
+            http_custom_test.go
+            engine.go
+            main.go
+            struct.go
+            registry.go
+            go.mod
+            settings.gradle.kts
+            build.gradle.kts
+            AndroidManifest.xml
+          )
+
+          for NAME in "${NAMES[@]}"; do
+            find "$ROOT" -type f -name "$NAME" \
+              ! -name 'crypt5-keys.json' \
+              ! -name 'privatekey.json' \
+              ! -name 'secrets.json' \
+              -print0 |
+            while IFS= read -r -d '' FILE; do
+              DEST="$OUT/${FILE#$ROOT/}"
+              mkdir -p "$(dirname "$DEST")"
+              cp "$FILE" "$DEST"
+            done
+          done
+
+          find "$OUT" -type f | sort > "$OUT/FILE-LIST.txt"
+
+      - name: Package sources
+        shell: bash
+        run: |
+          cd source-audit
+          zip -qr "$GITHUB_WORKSPACE/FalconVPN-Integration-Sources.zip" .
+
+      - name: Upload sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-Integration-Sources
+          path: FalconVPN-Integration-Sources.zip
+          retention-days: 7
