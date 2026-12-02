@@ -32,6 +32,7 @@ steps:
     shell: bash
     run: |
       set -e
+
       ZIP=$(find . -type f -name 'FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip' -print -quit)
 
       if [ -z "$ZIP" ]; then
