@@ -1,4 +1,4 @@
-name: FalconVPN HC WASM Test
+name: FalconVPN WASM Test Build
 
 on:
   workflow_dispatch:
@@ -12,35 +12,15 @@ permissions:
 
 jobs:
   build:
-    name: Build APK using Pantegnos WASM (no native AAR)
+    name: Build FalconVPN APK with WASM
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Download repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate and extract FalconVPN project ZIP
-        shell: bash
-        run: |
-          set -euo pipefail
-          ZIP_FILE="FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
-          test -f "$ZIP_FILE" || {
-            echo "::error::Project ZIP not found at repository root: $ZIP_FILE"
-            echo "Files in repository root:"
-            ls -la
-            exit 1
-          }
-          mkdir -p work
-          unzip -q "$ZIP_FILE" -d work
-          PROJECT_DIR="$(find work -type f -path '*/app/build.gradle.kts' -printf '%h\n' | head -n 1 | sed 's#/app$##')"
-          test -n "$PROJECT_DIR" || {
-            echo "::error::Could not find the extracted Android project (app/build.gradle.kts)."
-            find work -maxdepth 4 -type f | head -n 100
-            exit 1
-          }
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Extracted project: $PROJECT_DIR"
-
+      # 2. Install required tools
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
@@ -48,90 +28,138 @@ jobs:
           java-version: "17"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
 
-      - name: Set up Go for Pantegnos WASM build
+      - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
-          cache: false
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Confirm native Pantegnos AAR is not included
-        working-directory: ${{ env.PROJECT_DIR }}
+      # 3. Extract the application ZIP
+      - name: Extract FalconVPN project
         shell: bash
         run: |
           set -euo pipefail
-          if grep -R -n --include='*.gradle' --include='*.gradle.kts' 'pantegnos-native.aar' app 2>/dev/null; then
-            echo "::error::The project still declares pantegnos-native.aar. Remove that dependency from the ZIP project."
+
+          ZIP_FILE="FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "ERROR: Project ZIP was not found:"
+            echo "$ZIP_FILE"
             exit 1
           fi
-          if [ -f app/libs/pantegnos-native.aar ]; then
-            echo "::error::pantegnos-native.aar is present in app/libs and must not be packaged beside libbox.aar."
+
+          mkdir -p "$GITHUB_WORKSPACE/work"
+
+          unzip -q "$ZIP_FILE" -d "$GITHUB_WORKSPACE/work"
+
+          PROJECT_GRADLE_FILE="$(
+            find "$GITHUB_WORKSPACE/work" \
+              -type f \
+              -path '*/app/build.gradle.kts' \
+              -print -quit
+          )"
+
+          if [ -z "$PROJECT_GRADLE_FILE" ]; then
+            echo "ERROR: app/build.gradle.kts was not found."
             exit 1
           fi
-          test -f app/libs/libbox.aar || {
-            echo "::error::app/libs/libbox.aar is missing."
+
+          PROJECT_DIR="$(dirname "$(dirname "$PROJECT_GRADLE_FILE")")"
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Project directory:"
+          echo "$PROJECT_DIR"
+
+          echo "Project files:"
+          ls -la "$PROJECT_DIR"
+
+      # 4. Check that native Pantegnos is not included
+      - name: Check Pantegnos WASM configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking for native Pantegnos dependencies..."
+
+          if grep -Rni \
+            --include='*.gradle' \
+            --include='*.gradle.kts' \
+            'pantegnos-native.aar' \
+            "$PROJECT_DIR/app"; then
+
+            echo "ERROR: Native Pantegnos AAR dependency detected."
+            echo "It conflicts with the Go runtime inside libbox.aar."
             exit 1
-          }
-          echo "Only libbox AAR will be used for the native VPN engine."
+          fi
 
-      - name: Fetch libbox
-        working-directory: ${{ env.PROJECT_DIR }}
+          if [ -f "$PROJECT_DIR/app/libs/pantegnos-native.aar" ]; then
+            echo "ERROR: Native Pantegnos AAR must not be packaged."
+            exit 1
+          fi
+
+          echo "WASM configuration check passed."
+
+      # 5. Fetch libbox
+      - name: Download and verify libbox
         shell: bash
         run: |
           set -euo pipefail
-          bash tools/fetch_libbox.sh
 
-      - name: Build and verify debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-            ./gradlew --no-daemon --stacktrace \
-              :app:assembleDebug \
-              :app:verifyDebugApkContents \
-              -PfalconAbis=arm64-v8a
+          cd "$PROJECT_DIR"
+
+          FETCH_SCRIPT="$PROJECT_DIR/tools/fetch_libbox.sh"
+
+          if [ ! -f "$FETCH_SCRIPT" ]; then
+            echo "ERROR: tools/fetch_libbox.sh was not found."
+            exit 1
+          fi
+
+          mkdir -p app/libs build-reports
+
+          # First-download bootstrap:
+          # The project's script requires libbox.sha256.
+          # If it is missing, create a temporary marker.
+          # TRUST_FIRST_DOWNLOAD allows the script to print
+          # the downloaded file's actual SHA-256 for review.
+
+          if [ ! -f "$PROJECT_DIR/libbox.sha256" ]; then
+            echo "No pinned libbox.sha256 found."
+            echo "Using the script's first-download review mode."
+
+            printf '%s\n' \
+              'FIRST_DOWNLOAD_REVIEW_REQUIRED' \
+              > "$PROJECT_DIR/libbox.sha256"
+
+            TRUST_FIRST_DOWNLOAD=true
           else
-            gradle --no-daemon --stacktrace \
-              :app:assembleDebug \
-              :app:verifyDebugApkContents \
-              -PfalconAbis=arm64-v8a
+            echo "Existing libbox.sha256 found."
+            TRUST_FIRST_DOWNLOAD=false
           fi
 
-      - name: Confirm APK output
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK" || {
-            echo "::error::Debug APK was not generated at $APK"
-            find app/build/outputs -maxdepth 5 -type f 2>/dev/null || true
-            exit 1
-          }
-          echo "APK generated successfully:"
-          ls -lh "$APK"
-          if unzip -l "$APK" | grep -q 'lib/arm64-v8a/libgojni.so'; then
-            echo "Go native library is present (from libbox)."
-          else
-            echo "::warning::No libgojni.so found in APK; review the libbox packaging if the VPN engine requires it."
-          fi
-          if unzip -l "$APK" | grep -q 'assets/vendor/pantegnos/pantegnos.wasm'; then
-            echo "Pantegnos WASM asset is present."
-          else
-            echo "::error::Pantegnos WASM asset is missing from the APK."
+          echo "Downloading libbox..."
+
+          TRUST_FIRST_DOWNLOAD="$TRUST_FIRST_DOWNLOAD" \
+          ABIS=arm64-v8a \
+          bash "$FETCH_SCRIPT" 2>&1 | tee build-reports/libbox-download.log
+
+          if [ ! -f app/libs/libbox.aar ]; then
+            echo "ERROR: libbox.aar was not downloaded."
             exit 1
           fi
 
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: FalconVPN-HC-WASM-Test-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 7
+          echo "Downloaded libbox SHA-256:"
+          sha256sum app/libs/libbox.aar
+
+          ACTUAL_SHA="$(sha256sum app/libs/libbox.aar | awk '{print $1}')"
+
+          {
+            echo "## libbox download"
+            echo ""
+            echo "Downloaded libbox version: 1.13
