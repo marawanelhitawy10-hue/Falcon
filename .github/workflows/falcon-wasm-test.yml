@@ -48,9 +48,7 @@ jobs:
           java-version: "17"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: platform-tools
+        uses: android-actions/setup-android@v3
 
       - name: Set up Go for Pantegnos WASM build
         uses: actions/setup-go@v5
@@ -74,45 +72,18 @@ jobs:
             echo "::error::pantegnos-native.aar is present in app/libs and must not be packaged beside libbox.aar."
             exit 1
           fi
-          echo "Native Pantegnos AAR is absent; libbox will be fetched in the next step."
+          test -f app/libs/libbox.aar || {
+            echo "::error::app/libs/libbox.aar is missing."
+            exit 1
+          }
+          echo "Only libbox AAR will be used for the native VPN engine."
 
-      - name: Locate or fetch libbox AAR
+      - name: Fetch libbox
+        working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          PROJECT_DIR="${PROJECT_DIR}"
-          mkdir -p "$PROJECT_DIR/app/libs"
-
-          # First, use an AAR already bundled in the extracted project.
-          if [ -s "$PROJECT_DIR/app/libs/libbox.aar" ]; then
-            echo "Using existing libbox AAR bundled in the project ZIP."
-          else
-            # The fetch script may be stored at a different level in this repository/ZIP.
-            FETCH_SCRIPT="$(find "$PROJECT_DIR" "$GITHUB_WORKSPACE" -type f -name 'fetch_libbox.sh' -not -path '*/.git/*' -print -quit 2>/dev/null || true)"
-            if [ -n "$FETCH_SCRIPT" ]; then
-              echo "Found libbox fetch script: $FETCH_SCRIPT"
-              # Run it from the extracted project root: the script reads libbox.sha256
-              # using a project-root-relative path.
-              (cd "$PROJECT_DIR" && bash "$FETCH_SCRIPT")
-            else
-              echo "::error::No libbox.aar was bundled in the ZIP and fetch_libbox.sh was not found."
-              echo "Project libbox-related files:"
-              find "$PROJECT_DIR" -iname '*libbox*' -o -iname '*sing*box*' | head -n 100 || true
-              echo "Repository libbox-related files:"
-              find "$GITHUB_WORKSPACE" -path '*/.git' -prune -o \( -iname '*libbox*' -o -name 'fetch_libbox.sh' \) -print | head -n 100 || true
-              exit 1
-            fi
-          fi
-
-          test -s "$PROJECT_DIR/app/libs/libbox.aar" || {
-            echo "::error::libbox AAR is still missing after the locate/fetch step."
-            echo "Contents of app/libs:"
-            ls -lah "$PROJECT_DIR/app/libs" || true
-            exit 1
-          }
-          echo "libbox AAR is ready:"
-          ls -lh "$PROJECT_DIR/app/libs/libbox.aar"
+          bash tools/fetch_libbox.sh
 
       - name: Build and verify debug APK
         working-directory: ${{ env.PROJECT_DIR }}
