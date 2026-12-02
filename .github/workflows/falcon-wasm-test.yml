@@ -1,75 +1,264 @@
-      - name: Download and verify libbox
+name: FalconVPN WASM Test Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: FalconVPN APK Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      ABIS: arm64-v8a
+
+    steps:
+      # 1. Checkout
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Java
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # 3. Android SDK
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK components
+        run: |
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      # 4. Gradle
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # 5. Go
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      # 6. Extract ZIP and locate project
+      - name: Extract FalconVPN project
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Searching for fetch_libbox.sh..."
+          ZIP_FILE="FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
 
-          FETCH_SCRIPT="$(find "$GITHUB_WORKSPACE/work" \
-            -type f \
-            -path '*/tools/fetch_libbox.sh' \
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "::error::Project ZIP not found: $ZIP_FILE"
+            find . -maxdepth 3 -type f -iname "*.zip"
+            exit 1
+          fi
+
+          EXTRACT_DIR="$RUNNER_TEMP/falcon-work"
+          mkdir -p "$EXTRACT_DIR"
+
+          unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+          PROJECT_GRADLE="$(find "$EXTRACT_DIR" \
+            -type f -path "*/app/build.gradle.kts" \
+            -print -quit)"
+
+          if [ -z "$PROJECT_GRADLE" ]; then
+            echo "::error::Android project not found in ZIP."
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$(dirname "$PROJECT_GRADLE")")"
+
+          if [ ! -f "$PROJECT_DIR/settings.gradle.kts" ]; then
+            echo "::error::settings.gradle.kts is missing."
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Project located:"
+          echo "$PROJECT_DIR"
+
+      # 7. Find fetch script anywhere in extracted ZIP
+      - name: Locate libbox download script
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXTRACT_DIR="$RUNNER_TEMP/falcon-work"
+
+          FETCH_SCRIPT="$(find "$EXTRACT_DIR" \
+            -type f -name "fetch_libbox.sh" \
             -print -quit)"
 
           if [ -z "$FETCH_SCRIPT" ]; then
-            echo "ERROR: fetch_libbox.sh was not found anywhere."
-            echo "Searching extracted files:"
-            find "$GITHUB_WORKSPACE/work" -maxdepth 5 -type f | head -200
+            echo "::error::fetch_libbox.sh does not exist in the ZIP."
+            echo "Available tools directories:"
+            find "$EXTRACT_DIR" -type d -name tools -print
             exit 1
           fi
 
-          echo "Found script:"
+          ORIGINAL_TOOLS="$(dirname "$FETCH_SCRIPT")"
+
+          echo "Found:"
           echo "$FETCH_SCRIPT"
 
-          # Prepare tools directory inside the actual Android project.
           mkdir -p "$PROJECT_DIR/tools"
-          mkdir -p "$PROJECT_DIR/app/libs"
-          mkdir -p "$PROJECT_DIR/build-reports"
 
-          # Copy fetch script into the project.
-          cp "$FETCH_SCRIPT" "$PROJECT_DIR/tools/fetch_libbox.sh"
+          cp "$FETCH_SCRIPT" \
+            "$PROJECT_DIR/tools/fetch_libbox.sh"
 
-          # Copy the helper script if it exists beside the original.
-          ORIGINAL_TOOLS_DIR="$(dirname "$FETCH_SCRIPT")"
-
-          if [ -f "$ORIGINAL_TOOLS_DIR/libbox_report.sh" ]; then
-            cp "$ORIGINAL_TOOLS_DIR/libbox_report.sh" \
+          if [ -f "$ORIGINAL_TOOLS/libbox_report.sh" ]; then
+            cp "$ORIGINAL_TOOLS/libbox_report.sh" \
               "$PROJECT_DIR/tools/libbox_report.sh"
           fi
 
-          cd "$PROJECT_DIR"
+          chmod +x "$PROJECT_DIR/tools/fetch_libbox.sh"
 
-          # First-download review mode if no checksum exists.
-          if [ ! -f "$PROJECT_DIR/libbox.sha256" ]; then
-            printf '%s\n' \
-              'FIRST_DOWNLOAD_REVIEW_REQUIRED' \
-              > "$PROJECT_DIR/libbox.sha256"
+      # 8. Check native Pantegnos
+      - name: Check Pantegnos dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
 
-            TRUST_FIRST_DOWNLOAD=true
-          else
-            TRUST_FIRST_DOWNLOAD=false
-          fi
+          if grep -Rni \
+            --include="*.gradle" \
+            --include="*.gradle.kts" \
+            "pantegnos-native.aar" \
+            "$PROJECT_DIR/app"; then
 
-          echo "Running libbox download script..."
-
-          TRUST_FIRST_DOWNLOAD="$TRUST_FIRST_DOWNLOAD" \
-          ABIS=arm64-v8a \
-          bash tools/fetch_libbox.sh
-
-          if [ ! -f app/libs/libbox.aar ]; then
-            echo "ERROR: libbox.aar was not created."
+            echo "::error::Native Pantegnos AAR causes duplicate Go runtime classes."
             exit 1
           fi
 
-          echo "Downloaded libbox successfully."
+          if [ -f "$PROJECT_DIR/app/libs/pantegnos-native.aar" ]; then
+            echo "::error::Remove pantegnos-native.aar from this WASM build."
+            exit 1
+          fi
 
-          ACTUAL_SHA="$(sha256sum app/libs/libbox.aar | awk '{print $1}')"
+          echo "Pantegnos native dependency check passed."
 
-          echo "Actual SHA-256:"
-          echo "$ACTUAL_SHA"
+      # 9. Download libbox
+      - name: Download libbox
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          mkdir -p app/libs build-reports
+
+          if [ ! -f libbox.sha256 ]; then
+            echo "Creating temporary first-download marker."
+
+            printf '%s\n' \
+              "FIRST_DOWNLOAD_REVIEW_REQUIRED" \
+              > libbox.sha256
+          fi
+
+          echo "Running fetch_libbox.sh..."
+
+          TRUST_FIRST_DOWNLOAD=true \
+          ABIS="$ABIS" \
+          bash tools/fetch_libbox.sh 2>&1 \
+            | tee build-reports/libbox-download.log
+
+          if [ ! -s app/libs/libbox.aar ]; then
+            echo "::error::libbox.aar was not downloaded."
+            exit 1
+          fi
+
+          SHA="$(sha256sum app/libs/libbox.aar | awk '{print $1}')"
+
+          echo "Downloaded libbox SHA-256:"
+          echo "$SHA"
 
           {
             echo "## libbox SHA-256"
             echo '```'
-            echo "$ACTUAL_SHA"
+            echo "$SHA"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # 10. Build APK
+      - name: Build FalconVPN APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew :app:assembleDebug \
+              --no-daemon \
+              --stacktrace \
+              -PfalconAbis="$ABIS"
+          else
+            gradle :app:assembleDebug \
+              --no-daemon \
+              --stacktrace \
+              -PfalconAbis="$ABIS"
+          fi
+
+      # 11. Verify APK
+      - name: Verify APK contents
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          if [ -f gradlew ]; then
+            ./gradlew :app:verifyDebugApkContents \
+              --no-daemon \
+              --stacktrace \
+              -PfalconAbis="$ABIS"
+          else
+            gradle :app:verifyDebugApkContents \
+              --no-daemon \
+              --stacktrace \
+              -PfalconAbis="$ABIS"
+          fi
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "::error::APK was not generated."
+            exit 1
+          fi
+
+          mkdir -p build-reports
+
+          unzip -l "$APK" > build-reports/apk-contents.txt
+
+          grep -qi "pantegnos.wasm" build-reports/apk-contents.txt
+          grep -qi "wasm_exec.js" build-reports/apk-contents.txt
+          grep -qi "LICENSE-AGPL-3.0.txt" build-reports/apk-contents.txt
+
+          echo "APK verification passed."
+
+      # 12. Upload APK
+      - name: Upload FalconVPN APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-WASM-Debug-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      # 13. Upload reports
+      - name: Upload build reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-WASM-Build-Reports
+          path: ${{ env.PROJECT_DIR }}/build-reports/
+          if-no-files-found: ignore
+          retention-days: 14
