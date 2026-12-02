@@ -2,6 +2,7 @@ name: FalconVPN Pantegnos Native AAR
 
 on:
 workflow_dispatch:
+
 push:
 branches:
 - main
@@ -102,13 +103,8 @@ steps:
       set -e
       cd "$PANTE_DIR"
 
-      echo "Adding gobind tool dependency..."
       go get -tool golang.org/x/mobile/cmd/gobind
-
-      echo "Downloading Go dependencies..."
       go mod download
-
-      echo "Checking module dependencies..."
       go list -m golang.org/x/mobile
 
   - name: Install gomobile
@@ -117,7 +113,6 @@ steps:
       set -e
 
       go install golang.org/x/mobile/cmd/gomobile@latest
-
       echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
   - name: Initialize Android Toolchain
@@ -140,7 +135,6 @@ steps:
       set -e
       cd "$PANTE_DIR"
 
-      echo "Running Pantegnos tests..."
       go test ./internal/...
 
   - name: Build Native AAR
