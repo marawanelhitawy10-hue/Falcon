@@ -1,0 +1,128 @@
+name: FalconVPN Native Integration Test
+
+on:
+workflow_dispatch:
+inputs:
+native_run_id:
+description: "Successful Pantegnos Native AAR run ID"
+required: true
+default: "46926304562"
+type: string
+
+permissions:
+contents: read
+actions: read
+
+jobs:
+build:
+runs-on: ubuntu-latest
+timeout-minutes: 45
+
+steps:
+  - name: Checkout repository
+    uses: actions/checkout@v4
+
+  - name: Download Pantegnos Native AAR
+    uses: actions/download-artifact@v4
+    with:
+      name: FalconVPN-HC-Android-Native-Proof
+      path: native-artifact
+      github-token: ${{ secrets.GITHUB_TOKEN }}
+      run-id: ${{ inputs.native_run_id }}
+      repository: ${{ github.repository }}
+
+  - name: Preserve bridge source
+    shell: bash
+    run: |
+      set -euo pipefail
+      test -f app/src/main/java/com/falconvpn/app/vpn/engine/PantegnosNativeBridge.kt
+      mkdir -p "$RUNNER_TEMP/falcon-bridge"
+      cp app/src/main/java/com/falconvpn/app/vpn/engine/PantegnosNativeBridge.kt \
+        "$RUNNER_TEMP/falcon-bridge/PantegnosNativeBridge.kt"
+
+  - name: Extract project ZIP
+    shell: bash
+    run: |
+      set -euo pipefail
+
+      ARCHIVE="FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
+      test -f "$ARCHIVE"
+
+      mkdir -p "$RUNNER_TEMP/falcon-source"
+      unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/falcon-source"
+
+      SOURCE_DIR="$RUNNER_TEMP/falcon-source"
+
+      if [ ! -f "$SOURCE_DIR/settings.gradle.kts" ]; then
+        SOURCE_DIR="$(find "$RUNNER_TEMP/falcon-source" \
+          -type f -name settings.gradle.kts -printf '%h\n' | head -n 1)"
+      fi
+
+      test -n "$SOURCE_DIR"
+      test -f "$SOURCE_DIR/app/build.gradle.kts"
+
+      rsync -a "$SOURCE_DIR/" "$GITHUB_WORKSPACE/"
+
+  - name: Integrate native bridge and AAR
+    shell: bash
+    run: |
+      set -euo pipefail
+
+      AAR="$(find native-artifact -type f -name pantegnos-native.aar -print -quit)"
+      test -n "$AAR"
+
+      mkdir -p app/libs
+      cp "$AAR" app/libs/pantegnos-native.aar
+
+      BRIDGE="app/src/main/java/com/falconvpn/app/vpn/engine/PantegnosNativeBridge.kt"
+      mkdir -p "$(dirname "$BRIDGE")"
+      cp "$RUNNER_TEMP/falcon-bridge/PantegnosNativeBridge.kt" "$BRIDGE"
+
+      grep -q 'implementation(files("libs/pantegnos-native.aar"))' app/build.gradle.kts || \
+        sed -i '/implementation(files("libs\/libbox.aar"))/a\    implementation(files("libs/pantegnos-native.aar"))' app/build.gradle.kts
+
+      test -s app/libs/pantegnos-native.aar
+      test -s "$BRIDGE"
+
+      echo "Native AAR and Kotlin bridge integrated."
+
+  - name: Set up Go
+    uses: actions/setup-go@v5
+    with:
+      go-version-file: third_party/Pantegnos/go.mod
+      cache: true
+      cache-dependency-path: third_party/Pantegnos/go.sum
+
+  - name: Set up Java
+    uses: actions/setup-java@v4
+    with:
+      distribution: temurin
+      java-version: "17"
+
+  - name: Set up Android SDK
+    uses: android-actions/setup-android@v4
+
+  - name: Install Android SDK components
+    run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+  - name: Set up Gradle
+    uses: gradle/actions/setup-gradle@v4
+    with:
+      gradle-version: "8.10.2"
+
+  - name: Download and verify libbox
+    run: bash tools/fetch_libbox.sh ""
+
+  - name: Build and verify APK
+    run: |
+      gradle :app:verifyDebugApkContents \
+        --no-daemon \
+        --stacktrace \
+        -PfalconAbis=arm64-v8a
+
+  - name: Upload test APK
+    uses: actions/upload-artifact@v4
+    with:
+      name: FalconVPN-Native-Integration-Test
+      path: app/build/outputs/apk/debug/app-debug.apk
+      if-no-files-found: error
