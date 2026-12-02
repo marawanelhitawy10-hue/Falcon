@@ -74,11 +74,7 @@ jobs:
             echo "::error::pantegnos-native.aar is present in app/libs and must not be packaged beside libbox.aar."
             exit 1
           fi
-          test -f app/libs/libbox.aar || {
-            echo "::error::app/libs/libbox.aar is missing."
-            exit 1
-          }
-          echo "Only libbox AAR will be used for the native VPN engine."
+          echo "Native Pantegnos AAR is absent; libbox will be fetched in the next step."
 
       - name: Fetch libbox
         working-directory: ${{ env.PROJECT_DIR }}
@@ -86,6 +82,14 @@ jobs:
         run: |
           set -euo pipefail
           bash tools/fetch_libbox.sh
+          test -s app/libs/libbox.aar || {
+            echo "::error::fetch_libbox.sh completed but app/libs/libbox.aar was not created."
+            echo "Contents of app/libs:"
+            ls -lah app/libs || true
+            exit 1
+          }
+          echo "libbox AAR is ready:"
+          ls -lh app/libs/libbox.aar
 
       - name: Build and verify debug APK
         working-directory: ${{ env.PROJECT_DIR }}
