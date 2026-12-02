@@ -1,0 +1,240 @@
+name: FalconVPN Pantegnos HC Engine Audit
+
+on:
+workflow_dispatch:
+
+permissions:
+contents: read
+
+jobs:
+inspect-pantegnos:
+runs-on: ubuntu-latest
+
+steps:
+  - name: Checkout Falcon
+    uses: actions/checkout@v4
+    with:
+      ref: main
+
+  - name: Extract Falcon Source
+    shell: bash
+    run: |
+      set -e
+
+      ZIP="FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
+
+      if [ ! -f "$ZIP" ]; then
+        echo "ZIP not found: $ZIP"
+        ls -lh *.zip || true
+        exit 1
+      fi
+
+      mkdir -p project-src
+
+      python3 - <<'PY'
+      import zipfile
+      from pathlib import Path
+
+      archive = Path("FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip")
+      root = Path("project-src").resolve()
+
+      with zipfile.ZipFile(archive) as z:
+          for item in z.infolist():
+              target = (root / item.filename).resolve()
+
+              if target != root and root not in target.parents:
+                  raise RuntimeError("Unsafe ZIP path")
+
+              if item.is_dir():
+                  target.mkdir(parents=True, exist_ok=True)
+              else:
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with z.open(item) as src, open(target, "wb") as dst:
+                      dst.write(src.read())
+
+      print("Falcon source extracted.")
+      PY
+
+  - name: Locate Pantegnos
+    shell: bash
+    run: |
+      set -e
+
+      PANTEGNOS="project-src/third_party/Pantegnos"
+
+      if [ ! -f "$PANTEGNOS/go.mod" ]; then
+        echo "Pantegnos Go module not found."
+        find project-src/third_party -maxdepth 4 -name go.mod -print
+        exit 1
+      fi
+
+      echo "PANTEGNOS_DIR=$PANTEGNOS" >> "$GITHUB_ENV"
+
+      echo "Pantegnos module found."
+      cat "$PANTEGNOS/go.mod"
+
+  - name: Setup Go
+    uses: actions/setup-go@v6
+    with:
+      go-version: "1.26.3"
+      cache: false
+
+  - name: Inspect HC Decoder Source
+    shell: bash
+    run: |
+      set -e
+
+      mkdir -p pantegnos-audit/source
+
+      python3 - <<'PY'
+      import os
+      import shutil
+      from pathlib import Path
+
+      root = Path("project-src/third_party/Pantegnos")
+      out = Path("pantegnos-audit")
+      source_out = out / "source"
+
+      terms = [
+          "http custom",
+          "hcdecryptor",
+          "hcx1",
+          "hccfg",
+          "connectionMode",
+          "v2rayConfig",
+          "slowdns",
+          "decrypt",
+          "decryptHC",
+          "schema",
+          "Protections",
+          "Config",
+          "payload",
+          "sshField",
+          "proxy",
+          "hwid",
+          "passphrase",
+          "password",
+      ]
+
+      excluded_names = {
+          "crypt5-keys.json",
+          "privatekey.json",
+          "secrets.json",
+      }
+
+      report = [
+          "FALCONVPN PANTEGNOS HC ENGINE AUDIT",
+          "=" * 60,
+          "",
+          f"Module: {root}",
+          "",
+      ]
+
+      files = []
+
+      for current, dirs, names in os.walk(root):
+          dirs[:] = [
+              d for d in dirs
+              if d not in {
+                  ".git", "node_modules", "vendor",
+                  "build", "dist"
+              }
+          ]
+
+          for name in names:
+              path = Path(current) / name
+
+              if name.lower() in excluded_names:
+                  continue
+
+              if path.suffix.lower() not in {
+                  ".go", ".mod", ".sum", ".md"
+              }:
+                  continue
+
+              files.append(path)
+
+      report.append(f"Relevant source/document files: {len(files)}")
+      report.append("")
+
+      for path in sorted(files):
+          relative = path.relative_to(root)
+          report.append(f"FILE: {relative}")
+
+          if path.suffix.lower() in {".go", ".md"}:
+              try:
+                  content = path.read_text(
+                      encoding="utf-8",
+                      errors="replace"
+                  )
+              except Exception:
+                  continue
+
+              matches = []
+
+              for number, line in enumerate(content.splitlines(), 1):
+                  if any(term.lower() in line.lower() for term in terms):
+                      matches.append((number, line[:220]))
+
+              if matches:
+                  report.append("MATCHES:")
+                  for number, line in matches[:100]:
+                      report.append(f"  {number}: {line}")
+
+          destination = source_out / relative
+          destination.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(path, destination)
+          report.append("")
+
+      (out / "PANTEGNOS-HC-REPORT.txt").write_text(
+          "\n".join(report),
+          encoding="utf-8"
+      )
+
+      print("\n".join(report[:180]))
+      print(f"\nCollected {len(files)} source/document files.")
+      PY
+
+  - name: Test Pantegnos Go Engine
+    shell: bash
+    continue-on-error: true
+    run: |
+      cd "$PANTEGNOS_DIR"
+
+      {
+        echo "PANTEGNOS GO TEST"
+        echo "================="
+        echo ""
+        go version
+        echo ""
+        go test ./internal/...
+      } 2>&1 | tee "$GITHUB_WORKSPACE/pantegnos-audit/GO-TEST-REPORT.txt"
+
+  - name: Run Engine Smoke Test
+    shell: bash
+    continue-on-error: true
+    run: |
+      cd "$PANTEGNOS_DIR"
+
+      if [ -f tools/engine-smoke.mjs ]; then
+        node tools/engine-smoke.mjs \
+          2>&1 | tee "$GITHUB_WORKSPACE/pantegnos-audit/ENGINE-SMOKE-REPORT.txt"
+      else
+        echo "Engine smoke test not found." \
+          > "$GITHUB_WORKSPACE/pantegnos-audit/ENGINE-SMOKE-REPORT.txt"
+      fi
+
+  - name: Package Audit
+    if: always()
+    shell: bash
+    run: |
+      cd pantegnos-audit
+      zip -qr "$GITHUB_WORKSPACE/FalconVPN-Pantegnos-HC-Audit.zip" .
+
+  - name: Upload Pantegnos Audit
+    if: always()
+    uses: actions/upload-artifact@v4
+    with:
+      name: FalconVPN-Pantegnos-HC-Audit
+      path: FalconVPN-Pantegnos-HC-Audit.zip
+      retention-days: 7
