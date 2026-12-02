@@ -2,21 +2,17 @@ name: Falcon VPN Android Build
 
 on:
   push:
-    branches:
-      - main
-
+    branches: [main]
   workflow_dispatch:
     inputs:
       trust_first_download:
-        description: "Allow first libbox download when SHA-256 differs"
+        description: "Allow the first libbox download if its SHA-256 differs from the pinned value. Review the hash before updating libbox.sha256."
         type: boolean
         default: false
-
       abis:
         description: "Native ABIs to package"
         type: string
         default: "arm64-v8a"
-
       libbox_url:
         description: "Optional custom libbox.aar URL"
         type: string
@@ -34,26 +30,73 @@ jobs:
     name: Build and verify APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
-
     env:
       ABIS: ${{ inputs.abis || 'arm64-v8a' }}
       TRUST_FIRST_DOWNLOAD: ${{ inputs.trust_first_download && 'true' || 'false' }}
       LIBBOX_URL: ${{ inputs.libbox_url }}
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify repository layout
+      - name: Extract Falcon project ZIP
         shell: bash
         run: |
           set -euo pipefail
 
+          ARCHIVE=""
+          for candidate in FalconVPN-Clean-Repository.zip FalconVPN-Clean-Repository\ \(1\).zip; do
+            if [ -f "$candidate" ]; then
+              ARCHIVE="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$ARCHIVE" ]; then
+            ARCHIVE="$(find . -maxdepth 1 -type f -iname '*.zip' -print -quit)"
+          fi
+
+          if [ -z "$ARCHIVE" ]; then
+            echo "::error::No project ZIP found in the repository root."
+            echo "Upload FalconVPN-Clean-Repository.zip beside the .github folder."
+            exit 1
+          fi
+
+          echo "Using archive: $ARCHIVE"
+          mkdir -p "$RUNNER_TEMP/falcon-source"
+          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/falcon-source"
+
+          SOURCE_DIR="$RUNNER_TEMP/falcon-source"
+          if [ ! -f "$SOURCE_DIR/settings.gradle.kts" ]; then
+            SOURCE_DIR="$(find "$RUNNER_TEMP/falcon-source" -type f -name settings.gradle.kts -printf '%h\n' | head -n 1)"
+            if [ -z "$SOURCE_DIR" ]; then
+              echo "::error::settings.gradle.kts was not found inside the ZIP."
+              find "$RUNNER_TEMP/falcon-source" -maxdepth 3 -type f | head -n 80
+              exit 1
+            fi
+          fi
+
+          if [ ! -f "$SOURCE_DIR/app/build.gradle.kts" ] || \
+             [ ! -f "$SOURCE_DIR/tools/fetch_libbox.sh" ] || \
+             [ ! -f "$SOURCE_DIR/third_party/Pantegnos/go.mod" ]; then
+            echo "::error::The ZIP does not contain the expected Falcon Android project structure."
+            echo "Expected app/build.gradle.kts, tools/fetch_libbox.sh and third_party/Pantegnos/go.mod."
+            find "$SOURCE_DIR" -maxdepth 3 -type f | head -n 100
+            exit 1
+          fi
+
+          # Copy the actual project to the checkout root, but preserve the workflow
+          # that GitHub is currently executing.
+          rsync -a --exclude='.github/' "$SOURCE_DIR/" "$GITHUB_WORKSPACE/"
+
+      - name: Verify extracted project layout
+        shell: bash
+        run: |
+          set -euo pipefail
           test -f settings.gradle.kts
           test -f app/build.gradle.kts
           test -f tools/fetch_libbox.sh
           test -f third_party/Pantegnos/go.mod
-
           echo "Source version:"
           grep -nE 'version(Code|Name)' app/build.gradle.kts
 
@@ -69,20 +112,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           go test ./internal/modules/...
-
           mkdir -p ../../app/src/main/assets
-
-          GOOS=js GOARCH=wasm CGO_ENABLED=0 \
-            go build -trimpath \
-            -ldflags "-s -w" \
-            -o ../../app/src/main/assets/pantegnos.wasm \
-            ./cmd/wasm
-
-          cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" \
-            ../../app/src/main/assets/wasm_exec.js
-
+          GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../../app/src/main/assets/pantegnos.wasm ./cmd/wasm
+          cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" ../../app/src/main/assets/wasm_exec.js
           test -s ../../app/src/main/assets/pantegnos.wasm
           test -s ../../app/src/main/assets/wasm_exec.js
 
@@ -96,10 +129,7 @@ jobs:
         uses: android-actions/setup-android@v4
 
       - name: Install Android SDK components
-        run: |
-          sdkmanager \
-            'platforms;android-35' \
-            'build-tools;35.0.0'
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -108,8 +138,7 @@ jobs:
 
       - name: Download and verify libbox
         shell: bash
-        run: |
-          bash tools/fetch_libbox.sh "$LIBBOX_URL"
+        run: bash tools/fetch_libbox.sh "$LIBBOX_URL"
 
       - name: Upload libbox API report
         if: always()
@@ -120,26 +149,16 @@ jobs:
           if-no-files-found: ignore
 
       - name: Build APK and verify packaged contents
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          gradle :app:verifyDebugApkContents \
-            --no-daemon \
-            --stacktrace \
-            -PfalconAbis="$ABIS"
+        run: gradle :app:verifyDebugApkContents --no-daemon --stacktrace -PfalconAbis="$ABIS"
 
       - name: Create APK checksum
         shell: bash
         run: |
           set -euo pipefail
-
           cd app/build/outputs/apk/debug
-
           sha256sum *.apk | tee SHA256SUMS.txt
-
           {
-            echo "### APK checksum"
+            echo '### APK checksum'
             echo '```'
             cat SHA256SUMS.txt
             echo '```'
@@ -154,23 +173,15 @@ jobs:
             app/build/outputs/apk/debug/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Run unit tests
+      - name: Run unit tests (non-blocking)
         if: always()
         continue-on-error: true
-        run: |
-          gradle :app:testDebugUnitTest \
-            --no-daemon \
-            --stacktrace \
-            -PfalconAbis="$ABIS"
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace -PfalconAbis="$ABIS"
 
-      - name: Run Android lint
+      - name: Run Android lint (non-blocking)
         if: always()
         continue-on-error: true
-        run: |
-          gradle :app:lintDebug \
-            --no-daemon \
-            --stacktrace \
-            -PfalconAbis="$ABIS"
+        run: gradle :app:lintDebug --no-daemon --stacktrace -PfalconAbis="$ABIS"
 
       - name: Upload test and lint reports
         if: always()
