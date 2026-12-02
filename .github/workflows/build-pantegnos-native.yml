@@ -1,23 +1,23 @@
 name: FalconVPN Pantegnos Native AAR
 
 on:
-workflow_dispatch:
-
-push:
-branches:
-- main
-paths:
-- '.github/workflows/build-pantegnos-native.yml'
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-pantegnos-native.yml'
 
 permissions:
-contents: read
+  contents: read
 
 jobs:
-build-native:
-runs-on: ubuntu-latest
+  build-native:
+    runs-on: ubuntu-latest
 
-steps:
-  - name: Checkout FalconVPN
+    steps:
+      - name: Checkout FalconVPN
+        uses: actions/checkout@v4
     uses: actions/checkout@v4
 
   - name: Setup Go
