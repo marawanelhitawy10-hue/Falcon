@@ -1,0 +1,51 @@
+name: FalconVPN Show App Gradle
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  show:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Print app Gradle
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          import glob
+          import sys
+
+          files = glob.glob(
+              "**/FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip",
+              recursive=True
+          )
+
+          if not files:
+              print("ERROR: PROJECT ZIP NOT FOUND")
+              sys.exit(1)
+
+          with zipfile.ZipFile(files[0]) as z:
+              matches = [
+                  n for n in z.namelist()
+                  if n.replace("\\", "/").endswith("app/build.gradle.kts")
+              ]
+
+              if not matches:
+                  print("ERROR: app/build.gradle.kts NOT FOUND")
+                  print("\nZIP CONTENTS:")
+                  for n in z.namelist():
+                      if "build.gradle" in n:
+                          print(n)
+                  sys.exit(1)
+
+              print("========== APP BUILD GRADLE START ==========")
+              print(z.read(matches[0]).decode("utf-8"))
+              print("========== APP BUILD GRADLE END ==========")
+          PY
