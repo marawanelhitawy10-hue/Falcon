@@ -1,0 +1,226 @@
+name: FalconVPN WASM Test Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: FalconVPN HC Importer Build and Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      ABIS: arm64-v8a
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK components
+        run: |
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: false
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Extract FalconVPN project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE="$GITHUB_WORKSPACE/FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip"
+          EXTRACT_DIR="$RUNNER_TEMP/falcon-work"
+          test -f "$ZIP_FILE" || { echo "::error::Missing project ZIP: $ZIP_FILE"; exit 1; }
+          mkdir -p "$EXTRACT_DIR"
+          unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+          PROJECT_DIR=""
+          while IFS= read -r GRADLE_FILE; do
+            CANDIDATE="$(dirname "$(dirname "$GRADLE_FILE")")"
+            case "$CANDIDATE" in
+              */third_party/*|*/Pantegnos/*) continue ;;
+            esac
+            if [ -f "$CANDIDATE/app/src/main/java/com/falconvpn/app/MainActivity.kt" ] && \
+               { [ -f "$CANDIDATE/settings.gradle.kts" ] || [ -f "$CANDIDATE/settings.gradle" ]; }; then
+              PROJECT_DIR="$CANDIDATE"
+              break
+            fi
+          done < <(find "$EXTRACT_DIR" -type f -path "*/app/build.gradle.kts")
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::FalconVPN Android project was not found in ZIP."
+            find "$EXTRACT_DIR" -type f \( -name MainActivity.kt -o -name build.gradle.kts \)
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Selected project: $PROJECT_DIR"
+
+      - name: Apply FalconVPN HC importer patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATCH_ZIP="$GITHUB_WORKSPACE/FalconVPN-HC-Importer-Patch.zip"
+          PATCH_DIR="$RUNNER_TEMP/falcon-hc-patch"
+          test -f "$PATCH_ZIP" || {
+            echo "::error::Upload FalconVPN-HC-Importer-Patch.zip to the repository root first."
+            exit 1
+          }
+          mkdir -p "$PATCH_DIR"
+          unzip -oq "$PATCH_ZIP" -d "$PATCH_DIR"
+
+          for FILE in \
+            app/src/main/java/com/falconvpn/app/MainActivity.kt \
+            app/src/main/java/com/falconvpn/app/HttpCustomDecodedConfig.kt \
+            app/src/test/java/com/falconvpn/app/HttpCustomDecodedConfigTest.kt
+          do
+            test -s "$PATCH_DIR/$FILE" || { echo "::error::Patch file missing: $FILE"; exit 1; }
+            mkdir -p "$PROJECT_DIR/$(dirname "$FILE")"
+            cp "$PATCH_DIR/$FILE" "$PROJECT_DIR/$FILE"
+          done
+
+          grep -q "HttpCustomDecodedConfig.inspect(raw)" \
+            "$PROJECT_DIR/app/src/main/java/com/falconvpn/app/MainActivity.kt"
+          echo "HC importer patch applied."
+          {
+            echo "## HC importer patch"
+            echo "Applied bounded nested JSON/Base64/URL/compressed-data discovery and unit tests."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Locate libbox download script
+        shell: bash
+        run: |
+          set -euo pipefail
+          FETCH_SCRIPT="$PROJECT_DIR/tools/fetch_libbox.sh"
+          if [ ! -f "$FETCH_SCRIPT" ]; then
+            FETCH_SCRIPT="$(find "$PROJECT_DIR" -type f -name fetch_libbox.sh -print -quit)"
+          fi
+          test -n "$FETCH_SCRIPT" && test -f "$FETCH_SCRIPT" || {
+            echo "::error::fetch_libbox.sh not found in FalconVPN project."
+            exit 1
+          }
+          mkdir -p "$PROJECT_DIR/tools"
+          if [ "$FETCH_SCRIPT" != "$PROJECT_DIR/tools/fetch_libbox.sh" ]; then
+            cp "$FETCH_SCRIPT" "$PROJECT_DIR/tools/fetch_libbox.sh"
+          fi
+          chmod +x "$PROJECT_DIR/tools/fetch_libbox.sh"
+
+      - name: Check Pantegnos dependency layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Rni --include='*.gradle' --include='*.gradle.kts' \
+            'pantegnos-native.aar' "$PROJECT_DIR/app"; then
+            echo "::error::Do not package the native Pantegnos AAR beside libbox."
+            exit 1
+          fi
+          if [ -f "$PROJECT_DIR/app/libs/pantegnos-native.aar" ]; then
+            echo "::error::Remove pantegnos-native.aar."
+            exit 1
+          fi
+          test -d "$PROJECT_DIR/third_party/Pantegnos" || {
+            echo "::error::Pantegnos source folder missing from project ZIP."
+            exit 1
+          }
+
+      - name: Download libbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          mkdir -p app/libs build-reports
+          if [ ! -f libbox.sha256 ]; then
+            printf '%s\n' "FIRST_DOWNLOAD_REVIEW_REQUIRED" > libbox.sha256
+          fi
+          TRUST_FIRST_DOWNLOAD=true ABIS="$ABIS" \
+            bash tools/fetch_libbox.sh 2>&1 | tee build-reports/libbox-download.log
+          test -s app/libs/libbox.aar
+          sha256sum app/libs/libbox.aar | tee build-reports/libbox-sha256.txt
+
+      - name: Run unit tests and build verified APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          gradle :app:testDebugUnitTest :app:verifyDebugApkContents \
+            --no-daemon --stacktrace -PfalconAbis="$ABIS"
+
+      - name: Export patched source review
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          REVIEW_DIR="$RUNNER_TEMP/FalconVPN-Source-Review"
+          mkdir -p "$REVIEW_DIR/project" "$REVIEW_DIR/reports"
+          if [ -d "$PROJECT_DIR/app/src" ]; then
+            cp -R "$PROJECT_DIR/app/src" "$REVIEW_DIR/project/app-src"
+          fi
+          for FILE in settings.gradle.kts settings.gradle build.gradle.kts build.gradle gradle.properties app/build.gradle.kts app/build.gradle; do
+            if [ -f "$PROJECT_DIR/$FILE" ]; then
+              mkdir -p "$REVIEW_DIR/project/$(dirname "$FILE")"
+              cp "$PROJECT_DIR/$FILE" "$REVIEW_DIR/project/$FILE"
+            fi
+          done
+          if [ -d "$PROJECT_DIR/third_party/Pantegnos/internal" ]; then
+            mkdir -p "$REVIEW_DIR/project/Pantegnos-internal"
+            cp -R "$PROJECT_DIR/third_party/Pantegnos/internal" "$REVIEW_DIR/project/Pantegnos-internal/"
+          fi
+          if [ -d "$PROJECT_DIR/build-reports" ]; then
+            cp -R "$PROJECT_DIR/build-reports/." "$REVIEW_DIR/reports/"
+          fi
+          {
+            echo "FalconVPN patched source review"
+            echo "Generated files:"
+            find "$REVIEW_DIR" -type f | sort
+          } > "$REVIEW_DIR/SOURCE-MANIFEST.txt"
+          cd "$REVIEW_DIR"
+          zip -qr "$RUNNER_TEMP/FalconVPN-Source-Review.zip" .
+
+      - name: Upload FalconVPN debug APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-HC-Importer-Debug-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload FalconVPN source review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-Patched-Source-Review
+          path: ${{ runner.temp }}/FalconVPN-Source-Review.zip
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload test and build reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-HC-Importer-Reports
+          path: |
+            ${{ env.PROJECT_DIR }}/app/build/reports/tests/
+            ${{ env.PROJECT_DIR }}/app/build/test-results/
+            ${{ env.PROJECT_DIR }}/build-reports/
+          if-no-files-found: ignore
+          retention-days: 14
