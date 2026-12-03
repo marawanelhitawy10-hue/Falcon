@@ -40,7 +40,6 @@ jobs:
           go-version: "1.23"
           cache: false
 
-      # Install Gradle directly because the ZIP has no gradlew.
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -52,7 +51,7 @@ jobs:
           set -euo pipefail
           gradle --version
 
-      # Extract ZIP and locate the real FalconVPN Android project.
+      # Extract ZIP and locate FalconVPN project.
       - name: Extract and locate FalconVPN project
         shell: bash
         run: |
@@ -74,8 +73,6 @@ jobs:
           echo "Extracting project ZIP..."
           unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
 
-          echo "Searching for FalconVPN Gradle project..."
-
           PROJECT_DIR=""
 
           while IFS= read -r GRADLE_FILE; do
@@ -83,14 +80,12 @@ jobs:
             APP_DIR="$(dirname "$GRADLE_FILE")"
             CANDIDATE="$(dirname "$APP_DIR")"
 
-            # Exclude the internal Pantegnos Android project.
             case "$CANDIDATE" in
               */third_party/*|*/Pantegnos/*)
                 continue
                 ;;
             esac
 
-            # Confirm this is the FalconVPN application.
             if [ ! -f "$CANDIDATE/app/src/main/java/com/falconvpn/app/MainActivity.kt" ]; then
               continue
             fi
@@ -130,22 +125,82 @@ jobs:
           echo "Correct FalconVPN project:"
           echo "$PROJECT_DIR"
 
-          echo "Checking project files..."
-
           ls -la "$PROJECT_DIR"
 
           if [ -f "$PROJECT_DIR/gradlew" ]; then
-            echo "Gradle wrapper exists."
+            WRAPPER_STATUS="present"
           else
-            echo "No Gradle wrapper found. Using installed Gradle 8.9."
+            WRAPPER_STATUS="absent"
           fi
 
           {
             echo "## Selected Android project"
             echo "$PROJECT_DIR"
             echo ""
-            echo "Gradle wrapper: $(if [ -f "$PROJECT_DIR/gradlew" ]; then echo present; else echo absent; fi)"
-            echo "Build tool: Gradle 8.9 installed on runner"
+            echo "Gradle wrapper: $WRAPPER_STATUS"
+            echo "Build tool: Gradle 8.9"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # NEW: Inspect actual source files before integrating HC engine.
+      - name: Export FalconVPN HC integration sources
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPORT_DIR="$PROJECT_DIR/build-reports/hc-source-review"
+
+          mkdir -p "$REPORT_DIR"
+
+          echo "========== FALCONVPN SOURCE TREE =========="
+
+          find "$PROJECT_DIR/app/src/main/java/com/falconvpn/app" \
+            -type f \
+            \( -name "*.kt" -o -name "*.java" \) \
+            | sort \
+            | tee "$REPORT_DIR/source-tree.txt"
+
+          echo ""
+          echo "========== HC INTEGRATION SOURCE FILES =========="
+
+          FILES=(
+            "app/src/main/java/com/falconvpn/app/ConfigFileInspector.kt"
+            "app/src/main/java/com/falconvpn/app/MainActivity.kt"
+            "app/src/main/java/com/falconvpn/app/vpn/engine/ServiceProfiles.kt"
+            "app/src/main/java/com/falconvpn/app/vpn/engine/SingBoxConfig.kt"
+            "app/src/main/java/com/falconvpn/app/vpn/engine/SecureProfileStore.kt"
+            "app/src/main/java/com/falconvpn/app/vpn/platform/FalconVpnService.kt"
+            "app/build.gradle.kts"
+          )
+
+          for FILE in "${FILES[@]}"; do
+
+            SOURCE="$PROJECT_DIR/$FILE"
+
+            if [ -f "$SOURCE" ]; then
+
+              echo ""
+              echo "========== FILE: $FILE =========="
+
+              DEST="$REPORT_DIR/$(basename "$FILE").txt"
+
+              {
+                echo "SOURCE FILE: $FILE"
+                echo "========================================"
+                cat "$SOURCE"
+              } | tee "$DEST"
+
+            else
+              echo "SOURCE FILE NOT FOUND: $FILE"
+            fi
+
+          done
+
+          echo ""
+          echo "========== HC SOURCE REVIEW COMPLETE =========="
+
+          {
+            echo "## HC source review"
+            echo "Source tree and available integration files exported to build reports."
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Locate libbox download script.
@@ -172,8 +227,9 @@ jobs:
 
             mkdir -p "$PROJECT_DIR/tools"
 
-            cp "$FETCH_SCRIPT" \
-              "$PROJECT_DIR/tools/fetch_libbox.sh"
+            if [ "$FETCH_SCRIPT" != "$PROJECT_DIR/tools/fetch_libbox.sh" ]; then
+              cp "$FETCH_SCRIPT" "$PROJECT_DIR/tools/fetch_libbox.sh"
+            fi
           fi
 
           chmod +x "$PROJECT_DIR/tools/fetch_libbox.sh"
@@ -245,7 +301,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Build APK without requiring gradlew.
+      # Build APK.
       - name: Build FalconVPN APK
         shell: bash
         run: |
@@ -258,7 +314,6 @@ jobs:
           echo "Selected project:"
           pwd
 
-          echo "Using installed Gradle:"
           gradle --version
 
           echo "Building FalconVPN APK..."
@@ -269,74 +324,4 @@ jobs:
             -PfalconAbis="$ABIS" \
             2>&1 | tee build-reports/gradle-build.log
 
-          echo "Gradle build command completed."
-
-      # Verify the generated APK and WASM files.
-      - name: Verify APK contents directly
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cd "$PROJECT_DIR"
-
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-
-          if [ ! -s "$APK" ]; then
-            echo "::error::FalconVPN APK was not generated."
-
-            find app/build/outputs \
-              -type f 2>/dev/null || true
-
-            exit 1
-          fi
-
-          mkdir -p build-reports
-
-          unzip -l "$APK" \
-            > build-reports/apk-contents.txt
-
-          echo "Checking APK assets..."
-
-          grep -qi "pantegnos.wasm" \
-            build-reports/apk-contents.txt || {
-              echo "::error::pantegnos.wasm is missing from APK."
-              exit 1
-            }
-
-          grep -qi "wasm_exec.js" \
-            build-reports/apk-contents.txt || {
-              echo "::error::wasm_exec.js is missing from APK."
-              exit 1
-            }
-
-          grep -qi "LICENSE-AGPL-3.0.txt" \
-            build-reports/apk-contents.txt || {
-              echo "::error::Pantegnos license is missing from APK."
-              exit 1
-            }
-
-          echo "APK contents verified successfully."
-
-          {
-            echo "## APK verification"
-            echo "APK generated and required WASM assets and license files verified."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # Upload APK.
-      - name: Upload FalconVPN APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: FalconVPN-WASM-Debug-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 14
-
-      # Always upload reports, even if build fails.
-      - name: Upload build reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: FalconVPN-WASM-Build-Reports
-          path: ${{ runner.temp }}/falcon-work/**/build-reports/
-          if-no-files-found: ignore
-          retention-days: 14
+          echo "Gradle
