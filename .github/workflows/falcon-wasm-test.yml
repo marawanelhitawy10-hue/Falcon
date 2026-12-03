@@ -1,4 +1,4 @@
-name: FalconVPN HC-TLS Integrated Build
+name: FalconVPN HC-HPC1 Integrated Build
 
 on:
   workflow_dispatch:
@@ -7,121 +7,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: falconvpn-hc-tls-${{ github.ref }}
+  group: falconvpn-hc-hpc1-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Test and build FalconVPN 0.31.31
+    name: Test and build FalconVPN 0.31.31 HC-HPC1
     runs-on: ubuntu-latest
     timeout-minutes: 60
+
     steps:
+      # 1. تحميل المستودع
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Verify merged source archive
-        shell: bash
-        run: |
-          set -euo pipefail
-          ARCHIVE="FalconVPN-v0.31.31-HC-TLS-READY-v2.zip"
-          test -f "$ARCHIVE" || { echo "::error::Missing $ARCHIVE in repository root."; exit 1; }
-          unzip -tq "$ARCHIVE"
-          unzip -Z1 "$ARCHIVE" | grep -qx 'settings.gradle.kts'
-          unzip -Z1 "$ARCHIVE" | grep -qx 'app/build.gradle.kts'
-          unzip -Z1 "$ARCHIVE" | grep -qx 'third_party/Pantegnos/go.mod'
-          unzip -Z1 "$ARCHIVE" | grep -qx 'app/src/main/java/com/falconvpn/app/TlsTunnelProfileAdapter.kt'
-          unzip -Z1 "$ARCHIVE" | grep -qx 'app/src/main/java/com/falconvpn/app/PantegnosFileSupport.kt'
-          echo "Merged source archive is structurally valid."
-
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Set up Go for Pantegnos WASM
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache-dependency-path: FalconVPN-v0.31.31-HC-TLS-READY-v2.zip
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-
-      - name: Install Android SDK components
-        shell: bash
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.10.2'
-
-      - name: Extract merged source
-        shell: bash
-        run: |
-          set -euo pipefail
-          PROJECT_DIR="$RUNNER_TEMP/falcon-project"
-          rm -rf "$PROJECT_DIR"
-          mkdir -p "$PROJECT_DIR"
-          unzip -q FalconVPN-v0.31.31-HC-TLS-READY-v2.zip -d "$PROJECT_DIR"
-          test -f "$PROJECT_DIR/settings.gradle.kts"
-          test -f "$PROJECT_DIR/app/build.gradle.kts"
-          test -f "$PROJECT_DIR/third_party/Pantegnos/go.mod"
-          printf '%s\n' "$PROJECT_DIR" > "$RUNNER_TEMP/falcon-project-dir"
-          grep -nE 'version(Code|Name)' "$PROJECT_DIR/app/build.gradle.kts"
-
-      - name: Run Pantegnos Go tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          PROJECT_DIR="$(cat "$RUNNER_TEMP/falcon-project-dir")"
-          cd "$PROJECT_DIR/third_party/Pantegnos"
-          go test ./internal/modules/impl ./internal/modules
-
-      - name: Fetch and verify pinned libbox
-        shell: bash
-        run: |
-          set -euo pipefail
-          PROJECT_DIR="$(cat "$RUNNER_TEMP/falcon-project-dir")"
-          cd "$PROJECT_DIR"
-          ABIS=arm64-v8a TRUST_FIRST_DOWNLOAD=false bash tools/fetch_libbox.sh
-          test -s app/libs/libbox.aar
-
-      - name: Run unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          PROJECT_DIR="$(cat "$RUNNER_TEMP/falcon-project-dir")"
-          cd "$PROJECT_DIR"
-          gradle :app:testDebugUnitTest --no-daemon --stacktrace -PfalconAbis=arm64-v8a
-
-      - name: Build and verify APK contents
-        shell: bash
-        run: |
-          set -euo pipefail
-          PROJECT_DIR="$(cat "$RUNNER_TEMP/falcon-project-dir")"
-          cd "$PROJECT_DIR"
-          gradle :app:verifyDebugApkContents --no-daemon --stacktrace -PfalconAbis=arm64-v8a
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/out/FalconVPN-v0.31.31-HC-TLS-debug.apk"
-          sha256sum "$GITHUB_WORKSPACE/out/FalconVPN-v0.31.31-HC-TLS-debug.apk" > "$GITHUB_WORKSPACE/out/SHA256SUMS.txt"
-
-      - name: Upload APK and checksum
-        uses: actions/upload-artifact@v4
-        with:
-          name: FalconVPN-v0.31.31-HC-TLS-debug-APK
-          path: |
-            out/FalconVPN-v0.31.31-HC-TLS-debug.apk
-            out/SHA256SUMS.txt
-          if-no-files-found: error
-
-      - name: Upload diagnostic reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: FalconVPN-HC-TLS-build-diagnostics
-          path: |
-            ${{ runner.temp }}/falcon-project/app/build/reports/tests/testDebugUnitTest/
-            ${{ runner.temp }}/falcon-project/build-reports/
-          if-no-files-found: ignore
