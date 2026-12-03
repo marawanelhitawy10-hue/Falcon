@@ -3,16 +3,19 @@ name: Falcon VPN Android Build
 on:
   push:
     branches: [main]
+
   workflow_dispatch:
     inputs:
       trust_first_download:
-        description: "Allow the first libbox download if its SHA-256 differs from the pinned value. Review the hash before updating libbox.sha256."
+        description: "Allow the first libbox download if its SHA-256 differs from the pinned value."
         type: boolean
         default: false
+
       abis:
         description: "Native ABIs to package"
         type: string
         default: "arm64-v8a"
+
       libbox_url:
         description: "Optional custom libbox.aar URL"
         type: string
@@ -30,75 +33,140 @@ jobs:
     name: Build and verify APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
+
     env:
       ABIS: ${{ inputs.abis || 'arm64-v8a' }}
       TRUST_FIRST_DOWNLOAD: ${{ inputs.trust_first_download && 'true' || 'false' }}
       LIBBOX_URL: ${{ inputs.libbox_url }}
 
     steps:
+
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # --------------------------------------------------
+      # STEP 1: SELECT THE EXACT SOURCE ZIP
+      # --------------------------------------------------
 
       - name: Extract Falcon project ZIP
         shell: bash
         run: |
           set -euo pipefail
 
-          ARCHIVE=""
-          for candidate in FalconVPN-Clean-Repository.zip FalconVPN-Clean-Repository\ \(1\).zip; do
-            if [ -f "$candidate" ]; then
-              ARCHIVE="$candidate"
-              break
-            fi
-          done
+          ARCHIVE="FalconVPN-v0.32.14-HC-NATIVE-LOADER-FIX.zip"
 
-          if [ -z "$ARCHIVE" ]; then
-            ARCHIVE="$(find . -maxdepth 1 -type f -iname '*.zip' -print -quit)"
-          fi
+          echo "Checking required source archive..."
 
-          if [ -z "$ARCHIVE" ]; then
-            echo "::error::No project ZIP found in the repository root."
-            echo "Upload FalconVPN-Clean-Repository.zip beside the .github folder."
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "::error::Required source archive not found: $ARCHIVE"
+            echo "Upload the ZIP to the repository root."
             exit 1
           fi
 
           echo "Using archive: $ARCHIVE"
+
+          echo "Source archive SHA256:"
+          sha256sum "$ARCHIVE"
+
           mkdir -p "$RUNNER_TEMP/falcon-source"
+
           unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/falcon-source"
 
-          SOURCE_DIR="$RUNNER_TEMP/falcon-source"
-          if [ ! -f "$SOURCE_DIR/settings.gradle.kts" ]; then
-            SOURCE_DIR="$(find "$RUNNER_TEMP/falcon-source" -type f -name settings.gradle.kts -printf '%h\n' | head -n 1)"
-            if [ -z "$SOURCE_DIR" ]; then
-              echo "::error::settings.gradle.kts was not found inside the ZIP."
-              find "$RUNNER_TEMP/falcon-source" -maxdepth 3 -type f | head -n 80
-              exit 1
-            fi
-          fi
+          echo "ZIP extraction completed."
 
-          if [ ! -f "$SOURCE_DIR/app/build.gradle.kts" ] || \
-             [ ! -f "$SOURCE_DIR/tools/fetch_libbox.sh" ] || \
-             [ ! -f "$SOURCE_DIR/third_party/Pantegnos/go.mod" ]; then
-            echo "::error::The ZIP does not contain the expected Falcon Android project structure."
-            echo "Expected app/build.gradle.kts, tools/fetch_libbox.sh and third_party/Pantegnos/go.mod."
-            find "$SOURCE_DIR" -maxdepth 3 -type f | head -n 100
+          # Locate the Android project.
+          mapfile -t SETTINGS_FILES < <(
+            find "$RUNNER_TEMP/falcon-source" \
+              -type f \
+              -name settings.gradle.kts
+          )
+
+          if [ "${#SETTINGS_FILES[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one settings.gradle.kts file."
+            echo "Found: ${#SETTINGS_FILES[@]}"
+
+            find "$RUNNER_TEMP/falcon-source" \
+              -maxdepth 4 \
+              -type f | head -n 100
+
             exit 1
           fi
 
-          # Copy the actual project to the checkout root, but preserve the workflow
-          # that GitHub is currently executing.
-          rsync -a --exclude='.github/' "$SOURCE_DIR/" "$GITHUB_WORKSPACE/"
+          SOURCE_DIR="$(dirname "${SETTINGS_FILES[0]}")"
+
+          echo "Detected source directory:"
+          echo "$SOURCE_DIR"
+
+          # Verify expected project files.
+          if [ ! -f "$SOURCE_DIR/app/build.gradle.kts" ]; then
+            echo "::error::app/build.gradle.kts is missing."
+            exit 1
+          fi
+
+          if [ ! -f "$SOURCE_DIR/tools/fetch_libbox.sh" ]; then
+            echo "::error::tools/fetch_libbox.sh is missing."
+            exit 1
+          fi
+
+          if [ ! -f "$SOURCE_DIR/third_party/Pantegnos/go.mod" ]; then
+            echo "::error::Pantegnos source is missing."
+            exit 1
+          fi
+
+          # Verify the exact requested source version.
+          if ! grep -Eq 'versionName[[:space:]]*=[[:space:]]*"0\.32\.14"' \
+            "$SOURCE_DIR/app/build.gradle.kts"; then
+
+            echo "::error::Wrong source version. Expected 0.32.14."
+            grep -nE 'version(Code|Name)' \
+              "$SOURCE_DIR/app/build.gradle.kts" || true
+
+            exit 1
+          fi
+
+          if ! grep -Eq 'versionCode[[:space:]]*=[[:space:]]*87([^0-9]|$)' \
+            "$SOURCE_DIR/app/build.gradle.kts"; then
+
+            echo "::error::Wrong versionCode. Expected 87."
+            grep -nE 'version(Code|Name)' \
+              "$SOURCE_DIR/app/build.gradle.kts" || true
+
+            exit 1
+          fi
+
+          echo "Verified source version:"
+          grep -nE 'version(Code|Name)' \
+            "$SOURCE_DIR/app/build.gradle.kts"
+
+          # Copy project while preserving the active workflow.
+          rsync -a --exclude='.github/' \
+            "$SOURCE_DIR/" "$GITHUB_WORKSPACE/"
+
+          echo "Falcon source extraction completed."
+
+      # --------------------------------------------------
+      # STEP 2: VERIFY PROJECT LAYOUT
+      # --------------------------------------------------
 
       - name: Verify extracted project layout
         shell: bash
         run: |
           set -euo pipefail
+
           test -f settings.gradle.kts
           test -f app/build.gradle.kts
           test -f tools/fetch_libbox.sh
           test -f third_party/Pantegnos/go.mod
+
+          echo "Project layout verified."
+
           echo "Source version:"
-          grep -nE 'version(Code|Name)' app/build.gradle.kts
+          grep -nE 'version(Code|Name)' \
+            app/build.gradle.kts
+
+      # --------------------------------------------------
+      # STEP 3: SET UP GO
+      # --------------------------------------------------
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -107,17 +175,38 @@ jobs:
           cache: true
           cache-dependency-path: third_party/Pantegnos/go.sum
 
+      # --------------------------------------------------
+      # STEP 4: BUILD PANTEGNOS WASM
+      # --------------------------------------------------
+
       - name: Build Pantegnos WebAssembly assets
         working-directory: third_party/Pantegnos
         shell: bash
         run: |
           set -euo pipefail
+
           go test ./internal/modules/...
+
           mkdir -p ../../app/src/main/assets
-          GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../../app/src/main/assets/pantegnos.wasm ./cmd/wasm
-          cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" ../../app/src/main/assets/wasm_exec.js
+
+          GOOS=js GOARCH=wasm CGO_ENABLED=0 \
+            go build \
+            -trimpath \
+            -ldflags "-s -w" \
+            -o ../../app/src/main/assets/pantegnos.wasm \
+            ./cmd/wasm
+
+          cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" \
+            ../../app/src/main/assets/wasm_exec.js
+
           test -s ../../app/src/main/assets/pantegnos.wasm
           test -s ../../app/src/main/assets/wasm_exec.js
+
+          echo "Pantegnos WASM assets verified."
+
+      # --------------------------------------------------
+      # STEP 5: JAVA
+      # --------------------------------------------------
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -125,20 +214,38 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # --------------------------------------------------
+      # STEP 6: ANDROID SDK
+      # --------------------------------------------------
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
       - name: Install Android SDK components
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+        run: |
+          sdkmanager \
+            'platforms;android-35' \
+            'build-tools;35.0.0'
+
+      # --------------------------------------------------
+      # STEP 7: GRADLE
+      # --------------------------------------------------
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
 
+      # --------------------------------------------------
+      # STEP 8: LIBBOX
+      # --------------------------------------------------
+
       - name: Download and verify libbox
         shell: bash
-        run: bash tools/fetch_libbox.sh "$LIBBOX_URL"
+        run: |
+          set -euo pipefail
+
+          bash tools/fetch_libbox.sh "$LIBBOX_URL"
 
       - name: Upload libbox API report
         if: always()
@@ -148,21 +255,69 @@ jobs:
           path: build-reports/
           if-no-files-found: ignore
 
+      # --------------------------------------------------
+      # STEP 9: BUILD AND VERIFY APK
+      # --------------------------------------------------
+
       - name: Build APK and verify packaged contents
-        run: gradle :app:verifyDebugApkContents --no-daemon --stacktrace -PfalconAbis="$ABIS"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gradle :app:verifyDebugApkContents \
+            --no-daemon \
+            --stacktrace \
+            -PfalconAbis="$ABIS"
+
+      # --------------------------------------------------
+      # STEP 10: VERIFY APK EXISTS
+      # --------------------------------------------------
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="app/build/outputs/apk/debug"
+
+          if [ ! -d "$APK_DIR" ]; then
+            echo "::error::APK output directory is missing."
+            exit 1
+          fi
+
+          APK_COUNT="$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | wc -l)"
+
+          if [ "$APK_COUNT" -eq 0 ]; then
+            echo "::error::No APK was generated."
+            exit 1
+          fi
+
+          echo "Generated APK files:"
+          find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print
+
+      # --------------------------------------------------
+      # STEP 11: APK CHECKSUM
+      # --------------------------------------------------
 
       - name: Create APK checksum
         shell: bash
         run: |
           set -euo pipefail
+
           cd app/build/outputs/apk/debug
+
           sha256sum *.apk | tee SHA256SUMS.txt
+
           {
             echo '### APK checksum'
             echo '```'
             cat SHA256SUMS.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # --------------------------------------------------
+      # STEP 12: UPLOAD APK
+      # --------------------------------------------------
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -173,15 +328,35 @@ jobs:
             app/build/outputs/apk/debug/SHA256SUMS.txt
           if-no-files-found: error
 
+      # --------------------------------------------------
+      # STEP 13: UNIT TESTS
+      # --------------------------------------------------
+
       - name: Run unit tests (non-blocking)
         if: always()
         continue-on-error: true
-        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace -PfalconAbis="$ABIS"
+        run: |
+          gradle :app:testDebugUnitTest \
+            --no-daemon \
+            --stacktrace \
+            -PfalconAbis="$ABIS"
+
+      # --------------------------------------------------
+      # STEP 14: ANDROID LINT
+      # --------------------------------------------------
 
       - name: Run Android lint (non-blocking)
         if: always()
         continue-on-error: true
-        run: gradle :app:lintDebug --no-daemon --stacktrace -PfalconAbis="$ABIS"
+        run: |
+          gradle :app:lintDebug \
+            --no-daemon \
+            --stacktrace \
+            -PfalconAbis="$ABIS"
+
+      # --------------------------------------------------
+      # STEP 15: UPLOAD REPORTS
+      # --------------------------------------------------
 
       - name: Upload test and lint reports
         if: always()
