@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    name: FalconVPN APK Build
+    name: FalconVPN APK Build and Source Export
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -29,29 +29,23 @@ jobs:
         uses: android-actions/setup-android@v4
 
       - name: Install Android SDK components
-        shell: bash
         run: |
-          set -euo pipefail
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
-          cache: false
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      - name: Verify Gradle installation
-        shell: bash
-        run: |
-          set -euo pipefail
-          gradle --version
+      # ------------------------------------------
+      # Extract and locate FalconVPN
+      # ------------------------------------------
 
-      # Extract ZIP and locate FalconVPN project.
       - name: Extract and locate FalconVPN project
         shell: bash
         run: |
@@ -61,24 +55,21 @@ jobs:
 
           if [ ! -f "$ZIP_FILE" ]; then
             echo "::error::Project ZIP not found: $ZIP_FILE"
-            find . -maxdepth 4 -type f -iname "*.zip"
+            find . -maxdepth 3 -type f -iname "*.zip"
             exit 1
           fi
 
           EXTRACT_DIR="$RUNNER_TEMP/falcon-work"
 
-          rm -rf "$EXTRACT_DIR"
           mkdir -p "$EXTRACT_DIR"
 
-          echo "Extracting project ZIP..."
           unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
 
           PROJECT_DIR=""
 
           while IFS= read -r GRADLE_FILE; do
 
-            APP_DIR="$(dirname "$GRADLE_FILE")"
-            CANDIDATE="$(dirname "$APP_DIR")"
+            CANDIDATE="$(dirname "$(dirname "$GRADLE_FILE")")"
 
             case "$CANDIDATE" in
               */third_party/*|*/Pantegnos/*)
@@ -86,159 +77,191 @@ jobs:
                 ;;
             esac
 
-            if [ ! -f "$CANDIDATE/app/src/main/java/com/falconvpn/app/MainActivity.kt" ]; then
-              continue
+            if [ -f "$CANDIDATE/app/src/main/java/com/falconvpn/app/MainActivity.kt" ]; then
+              PROJECT_DIR="$CANDIDATE"
+              break
             fi
 
-            if [ ! -f "$CANDIDATE/settings.gradle.kts" ] && \
-               [ ! -f "$CANDIDATE/settings.gradle" ]; then
-              continue
-            fi
-
-            PROJECT_DIR="$CANDIDATE"
-            break
-
-          done < <(
-            find "$EXTRACT_DIR" \
-              -type f \
-              -path "*/app/build.gradle.kts"
-          )
+          done < <(find "$EXTRACT_DIR" -type f -path "*/app/build.gradle.kts")
 
           if [ -z "$PROJECT_DIR" ]; then
             echo "::error::FalconVPN Android project was not found."
 
-            echo "Detected Gradle files:"
-            find "$EXTRACT_DIR" \
-              -type f \
-              \( -name "build.gradle" -o -name "build.gradle.kts" \)
+            find "$EXTRACT_DIR" -type f \
+              \( -name "MainActivity.kt" -o -name "build.gradle.kts" \)
 
-            echo "Detected important files:"
-            find "$EXTRACT_DIR" \
-              -type f \
-              \( -name "MainActivity.kt" -o -name "settings.gradle" -o -name "settings.gradle.kts" -o -name "gradlew" \)
+            exit 1
+          fi
 
+          if [ ! -f "$PROJECT_DIR/settings.gradle.kts" ] && \
+             [ ! -f "$PROJECT_DIR/settings.gradle" ]; then
+            echo "::error::FalconVPN settings file is missing."
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Correct FalconVPN project:"
+          echo "FalconVPN project:"
           echo "$PROJECT_DIR"
 
-          ls -la "$PROJECT_DIR"
-
-          if [ -f "$PROJECT_DIR/gradlew" ]; then
-            WRAPPER_STATUS="present"
-          else
-            WRAPPER_STATUS="absent"
-          fi
-
           {
-            echo "## Selected Android project"
+            echo "## Selected FalconVPN project"
             echo "$PROJECT_DIR"
-            echo ""
-            echo "Gradle wrapper: $WRAPPER_STATUS"
-            echo "Build tool: Gradle 8.9"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # NEW: Inspect actual source files before integrating HC engine.
-      - name: Export FalconVPN HC integration sources
+      # ------------------------------------------
+      # Export source files for HC investigation
+      # ------------------------------------------
+
+      - name: Export FalconVPN source review
         shell: bash
         run: |
           set -euo pipefail
 
-          REPORT_DIR="$PROJECT_DIR/build-reports/hc-source-review"
+          REVIEW_DIR="$RUNNER_TEMP/FalconVPN-Source-Review"
 
-          mkdir -p "$REPORT_DIR"
+          mkdir -p "$REVIEW_DIR/project"
+          mkdir -p "$PROJECT_DIR/build-reports"
 
-          echo "========== FALCONVPN SOURCE TREE =========="
+          cd "$PROJECT_DIR"
 
-          find "$PROJECT_DIR/app/src/main/java/com/falconvpn/app" \
-            -type f \
-            \( -name "*.kt" -o -name "*.java" \) \
-            | sort \
-            | tee "$REPORT_DIR/source-tree.txt"
+          echo "Exporting FalconVPN source files..."
 
-          echo ""
-          echo "========== HC INTEGRATION SOURCE FILES =========="
+          # Export Kotlin, Java and XML source files.
+          if [ -d "app/src" ]; then
 
-          FILES=(
-            "app/src/main/java/com/falconvpn/app/ConfigFileInspector.kt"
-            "app/src/main/java/com/falconvpn/app/MainActivity.kt"
-            "app/src/main/java/com/falconvpn/app/vpn/engine/ServiceProfiles.kt"
-            "app/src/main/java/com/falconvpn/app/vpn/engine/SingBoxConfig.kt"
-            "app/src/main/java/com/falconvpn/app/vpn/engine/SecureProfileStore.kt"
-            "app/src/main/java/com/falconvpn/app/vpn/platform/FalconVpnService.kt"
-            "app/build.gradle.kts"
-          )
+            while IFS= read -r -d '' FILE; do
 
-          for FILE in "${FILES[@]}"; do
+              mkdir -p "$REVIEW_DIR/project/$(dirname "$FILE")"
 
-            SOURCE="$PROJECT_DIR/$FILE"
+              cp "$FILE" "$REVIEW_DIR/project/$FILE"
 
-            if [ -f "$SOURCE" ]; then
+            done < <(
+              find app/src -type f \
+                \( -name "*.kt" -o -name "*.java" -o -name "*.xml" \) \
+                -print0
+            )
 
-              echo ""
-              echo "========== FILE: $FILE =========="
+          fi
 
-              DEST="$REPORT_DIR/$(basename "$FILE").txt"
+          # Export important Gradle configuration files.
+          for FILE in \
+            settings.gradle.kts \
+            settings.gradle \
+            build.gradle.kts \
+            build.gradle \
+            gradle.properties \
+            app/build.gradle.kts \
+            app/build.gradle \
+            gradle/libs.versions.toml
+          do
 
-              {
-                echo "SOURCE FILE: $FILE"
-                echo "========================================"
-                cat "$SOURCE"
-              } | tee "$DEST"
+            if [ -f "$FILE" ]; then
 
-            else
-              echo "SOURCE FILE NOT FOUND: $FILE"
+              mkdir -p "$REVIEW_DIR/project/$(dirname "$FILE")"
+
+              cp "$FILE" "$REVIEW_DIR/project/$FILE"
+
             fi
 
           done
 
-          echo ""
-          echo "========== HC SOURCE REVIEW COMPLETE =========="
+          # Export libbox download script if available.
+          if [ -f "tools/fetch_libbox.sh" ]; then
+
+            mkdir -p "$REVIEW_DIR/project/tools"
+
+            cp tools/fetch_libbox.sh \
+              "$REVIEW_DIR/project/tools/"
+
+          fi
+
+          # Create a source inventory.
+          {
+            echo "FalconVPN Source Review"
+            echo "======================="
+            echo ""
+            echo "Project: $PROJECT_DIR"
+            echo ""
+            echo "Exported source files:"
+            echo ""
+
+            find "$REVIEW_DIR/project" -type f | sort
+
+          } > "$REVIEW_DIR/SOURCE-MANIFEST.txt"
+
+          # Create a separate copy of important HC-related files.
+          mkdir -p "$REVIEW_DIR/HC-Files"
+
+          while IFS= read -r -d '' FILE; do
+
+            NAME="$(basename "$FILE")"
+
+            case "$NAME" in
+              *Config*|*Import*|*Profile*|*Service*|*Inspector*)
+                cp "$FILE" "$REVIEW_DIR/HC-Files/"
+                ;;
+            esac
+
+          done < <(
+            find app/src -type f \
+              \( -name "*.kt" -o -name "*.java" \) \
+              -print0
+          )
+
+          # Build ZIP archive.
+          cd "$REVIEW_DIR"
+
+          zip -qr "$RUNNER_TEMP/FalconVPN-Source-Review.zip" .
+
+          echo "Source review archive created."
 
           {
-            echo "## HC source review"
-            echo "Source tree and available integration files exported to build reports."
+            echo "## Source export"
+            echo "FalconVPN source review archive created successfully."
+            echo ""
+            echo "Exported files:"
+            find "$REVIEW_DIR/project" -type f | wc -l
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Locate libbox download script.
+      # ------------------------------------------
+      # Locate libbox script
+      # ------------------------------------------
+
       - name: Locate libbox download script
         shell: bash
         run: |
           set -euo pipefail
 
           if [ -f "$PROJECT_DIR/tools/fetch_libbox.sh" ]; then
+
             FETCH_SCRIPT="$PROJECT_DIR/tools/fetch_libbox.sh"
+
           else
-            FETCH_SCRIPT="$(
-              find "$PROJECT_DIR" \
-                -type f \
-                -name "fetch_libbox.sh" \
-                -print -quit
-            )"
+
+            FETCH_SCRIPT="$(find "$PROJECT_DIR" \
+              -type f -name fetch_libbox.sh \
+              -print -quit)"
 
             if [ -z "$FETCH_SCRIPT" ]; then
               echo "::error::fetch_libbox.sh not found."
-              find "$PROJECT_DIR" -maxdepth 5 -type f | head -200
               exit 1
             fi
 
             mkdir -p "$PROJECT_DIR/tools"
 
-            if [ "$FETCH_SCRIPT" != "$PROJECT_DIR/tools/fetch_libbox.sh" ]; then
-              cp "$FETCH_SCRIPT" "$PROJECT_DIR/tools/fetch_libbox.sh"
-            fi
+            cp "$FETCH_SCRIPT" "$PROJECT_DIR/tools/fetch_libbox.sh"
+
           fi
 
           chmod +x "$PROJECT_DIR/tools/fetch_libbox.sh"
 
-          mkdir -p "$PROJECT_DIR/build-reports"
-
           echo "libbox download script found."
 
-      # Prevent Native Pantegnos AAR conflicts with libbox.
+      # ------------------------------------------
+      # Check Pantegnos dependencies
+      # ------------------------------------------
+
       - name: Check Pantegnos dependencies
         shell: bash
         run: |
@@ -252,16 +275,22 @@ jobs:
 
             echo "::error::Native Pantegnos AAR must not be used with libbox."
             exit 1
+
           fi
 
           if [ -f "$PROJECT_DIR/app/libs/pantegnos-native.aar" ]; then
+
             echo "::error::Remove pantegnos-native.aar from this build."
             exit 1
+
           fi
 
-          echo "WASM build dependency check passed."
+          echo "WASM dependency check passed."
 
-      # Download libbox.
+      # ------------------------------------------
+      # Download libbox
+      # ------------------------------------------
+
       - name: Download libbox
         shell: bash
         run: |
@@ -272,12 +301,8 @@ jobs:
           mkdir -p app/libs build-reports
 
           if [ ! -f libbox.sha256 ]; then
-            printf '%s\n' \
-              "FIRST_DOWNLOAD_REVIEW_REQUIRED" \
-              > libbox.sha256
+            printf '%s\n' "FIRST_DOWNLOAD_REVIEW_REQUIRED" > libbox.sha256
           fi
-
-          echo "Downloading libbox..."
 
           TRUST_FIRST_DOWNLOAD=true \
           ABIS="$ABIS" \
@@ -291,8 +316,7 @@ jobs:
 
           SHA="$(sha256sum app/libs/libbox.aar | awk '{print $1}')"
 
-          echo "Downloaded libbox SHA-256:"
-          echo "$SHA"
+          echo "Downloaded libbox SHA-256: $SHA"
 
           {
             echo "## libbox SHA-256"
@@ -301,7 +325,10 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Build APK.
+      # ------------------------------------------
+      # Build APK
+      # ------------------------------------------
+
       - name: Build FalconVPN APK
         shell: bash
         run: |
@@ -309,19 +336,94 @@ jobs:
 
           cd "$PROJECT_DIR"
 
-          mkdir -p build-reports
-
-          echo "Selected project:"
-          pwd
-
+          echo "Gradle version:"
           gradle --version
 
-          echo "Building FalconVPN APK..."
+          echo "Building FalconVPN..."
 
           gradle :app:assembleDebug \
             --no-daemon \
             --stacktrace \
-            -PfalconAbis="$ABIS" \
-            2>&1 | tee build-reports/gradle-build.log
+            -PfalconAbis="$ABIS"
 
-          echo "Gradle
+      # ------------------------------------------
+      # Verify APK
+      # ------------------------------------------
+
+      - name: Verify APK contents
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+
+            echo "::error::FalconVPN APK was not generated."
+
+            find app/build/outputs -type f 2>/dev/null || true
+
+            exit 1
+
+          fi
+
+          mkdir -p build-reports
+
+          unzip -l "$APK" > build-reports/apk-contents.txt
+
+          grep -qi "pantegnos.wasm" build-reports/apk-contents.txt || {
+            echo "::error::pantegnos.wasm is missing."
+            exit 1
+          }
+
+          grep -qi "wasm_exec.js" build-reports/apk-contents.txt || {
+            echo "::error::wasm_exec.js is missing."
+            exit 1
+          }
+
+          grep -qi "LICENSE-AGPL-3.0.txt" build-reports/apk-contents.txt || {
+            echo "::error::Pantegnos license is missing."
+            exit 1
+          }
+
+          echo "APK contents verified successfully."
+
+      # ------------------------------------------
+      # Upload source review
+      # ------------------------------------------
+
+      - name: Upload FalconVPN Source Review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-Source-Review
+          path: ${{ runner.temp }}/FalconVPN-Source-Review.zip
+          if-no-files-found: warn
+          retention-days: 14
+
+      # ------------------------------------------
+      # Upload APK
+      # ------------------------------------------
+
+      - name: Upload FalconVPN APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-WASM-Debug-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      # ------------------------------------------
+      # Upload build reports
+      # ------------------------------------------
+
+      - name: Upload build reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-WASM-Build-Reports
+          path: ${{ env.PROJECT_DIR }}/build-reports/
+          if-no-files-found: ignore
+          retention-days: 14
