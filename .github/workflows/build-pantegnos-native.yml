@@ -35,19 +35,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ZIP="$(find . -type f -name 'FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip' -print -quit)"
+
+          ZIP="$(find . -type f \
+            -name 'FalconVPN-v0.31.31-HC-PROXY-FINGERPRINT-REPACKED.zip' \
+            -print -quit)"
+
           if [ -z "$ZIP" ]; then
             echo "::error::Source ZIP not found"
             exit 1
           fi
-          mkdir -p extracted
+
+          mkdir -p extracted output
           unzip -q "$ZIP" -d extracted
-          GO_MOD="$(find extracted -type f -path '*/third_party/Pantegnos/go.mod' -print -quit)"
+
+          GO_MOD="$(find extracted -type f \
+            -path '*/third_party/Pantegnos/go.mod' \
+            -print -quit)"
+
           if [ -z "$GO_MOD" ]; then
             echo "::error::Pantegnos go.mod not found"
             exit 1
           fi
+
           PANTE_DIR="${GO_MOD%/go.mod}"
+
           echo "PANTE_DIR=$PANTE_DIR" >> "$GITHUB_ENV"
           echo "Pantegnos directory: $PANTE_DIR"
 
@@ -55,8 +66,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           cd "$PANTE_DIR"
           mkdir -p mobilebridge
+
           cat > mobilebridge/bridge.go <<'EOF'
           package mobilebridge
 
@@ -83,13 +96,13 @@ jobs:
               return string(output)
           }
           EOF
-          echo "Native bridge created"
 
       - name: Add Gomobile Dependencies
         shell: bash
         run: |
           set -euo pipefail
           cd "$PANTE_DIR"
+
           go get -tool golang.org/x/mobile/cmd/gobind
           go mod download
           go list -m golang.org/x/mobile
@@ -98,6 +111,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           go install golang.org/x/mobile/cmd/gomobile@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
@@ -105,15 +119,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           export PATH="$(go env GOPATH)/bin:$PATH"
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+
           if [ ! -d "$ANDROID_NDK_HOME" ]; then
-            echo "::error::Android NDK not found: $ANDROID_NDK_HOME"
+            echo "::error::Android NDK not found"
             exit 1
           fi
+
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+
           gomobile init
 
       - name: Test Pantegnos Go Engine
@@ -126,13 +144,17 @@ jobs:
       - name: Build Native AAR
         shell: bash
         run: |
-          set -u
+          set -euo pipefail
+
           mkdir -p "$GITHUB_WORKSPACE/output"
           cd "$PANTE_DIR"
+
           export PATH="$(go env GOPATH)/bin:$PATH"
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+
           set +e
+
           gomobile bind \
             -v \
             -target=android/arm64 \
@@ -140,32 +162,106 @@ jobs:
             -o "$GITHUB_WORKSPACE/output/pantegnos-native.aar" \
             ./mobilebridge \
             > "$GITHUB_WORKSPACE/output/NATIVE-BUILD-LOG.txt" 2>&1
+
           RESULT=$?
+
+          set -e
+
           echo "$RESULT" > "$GITHUB_WORKSPACE/output/BUILD-EXIT-CODE.txt"
+
           cat "$GITHUB_WORKSPACE/output/NATIVE-BUILD-LOG.txt"
+
           if [ "$RESULT" -ne 0 ]; then
             echo "::error::Native AAR compilation failed"
             exit "$RESULT"
           fi
+
+          if [ ! -s "$GITHUB_WORKSPACE/output/pantegnos-native.aar" ]; then
+            echo "::error::AAR is missing or empty"
+            exit 1
+          fi
+
           echo "AAR BUILD: PASS"
-          ls -lh "$GITHUB_WORKSPACE/output/pantegnos-native.aar"
+
+      - name: Verify AAR Integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import io
+          import zipfile
+          from pathlib import Path
+
+          aar = Path("output/pantegnos-native.aar")
+
+          if not aar.is_file() or aar.stat().st_size == 0:
+              raise SystemExit("ERROR: AAR missing or empty")
+
+          print("AAR size:", aar.stat().st_size)
+
+          with zipfile.ZipFile(aar, "r") as z:
+              bad = z.testzip()
+
+              if bad:
+                  raise SystemExit(f"ERROR: Corrupt AAR entry: {bad}")
+
+              names = set(z.namelist())
+
+              required = {
+                  "AndroidManifest.xml",
+                  "classes.jar",
+                  "jni/arm64-v8a/libgojni.so",
+              }
+
+              missing = required - names
+
+              if missing:
+                  raise SystemExit(
+                      "ERROR: Missing AAR entries: " + ", ".join(sorted(missing))
+                  )
+
+              classes = z.read("classes.jar")
+
+              with zipfile.ZipFile(io.BytesIO(classes), "r") as jar:
+                  bad_jar = jar.testzip()
+
+                  if bad_jar:
+                      raise SystemExit(
+                          f"ERROR: Corrupt classes.jar entry: {bad_jar}"
+                      )
+
+              native = z.read("jni/arm64-v8a/libgojni.so")
+
+              if not native:
+                  raise SystemExit("ERROR: Native library is empty")
+
+          print("AAR ZIP integrity: PASS")
+          print("classes.jar integrity: PASS")
+          print("libgojni.so: PASS")
+          print("NATIVE AAR VERIFICATION: SUCCESS")
+          PY
+
+          sha256sum output/pantegnos-native.aar \
+            | tee output/AAR-SHA256.txt
 
       - name: Upload Native Build Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: FalconVPN-HC-Android-Native-Proof
-          path: output/
+          name: FalconVPN-HC-Native-Build-Reports
+          path: |
+            output/NATIVE-BUILD-LOG.txt
+            output/BUILD-EXIT-CODE.txt
           if-no-files-found: warn
 
-      - name: Verify Native AAR
+      - name: Upload Verified Native AAR
         if: success()
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ ! -s output/pantegnos-native.aar ]; then
-            echo "::error::AAR file is missing or empty"
-            exit 1
-          fi
-          echo "SUCCESS: Pantegnos Native AAR built successfully"
-          ls -lh output/pantegnos-native.aar
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-HC-Android-Native-Proof
+          path: |
+            output/pantegnos-native.aar
+            output/AAR-SHA256.txt
+          compression-level: 0
+          if-no-files-found: error
