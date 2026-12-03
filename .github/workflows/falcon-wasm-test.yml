@@ -29,17 +29,30 @@ jobs:
         uses: android-actions/setup-android@v4
 
       - name: Install Android SDK components
+        shell: bash
         run: |
+          set -euo pipefail
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
+          cache: false
 
-      - name: Set up Gradle
+      # Install Gradle directly because the ZIP has no gradlew.
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
 
+      - name: Verify Gradle installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --version
+
+      # Extract ZIP and locate the real FalconVPN Android project.
       - name: Extract and locate FalconVPN project
         shell: bash
         run: |
@@ -49,45 +62,66 @@ jobs:
 
           if [ ! -f "$ZIP_FILE" ]; then
             echo "::error::Project ZIP not found: $ZIP_FILE"
-            find . -maxdepth 3 -type f -iname "*.zip"
+            find . -maxdepth 4 -type f -iname "*.zip"
             exit 1
           fi
 
           EXTRACT_DIR="$RUNNER_TEMP/falcon-work"
+
+          rm -rf "$EXTRACT_DIR"
           mkdir -p "$EXTRACT_DIR"
 
+          echo "Extracting project ZIP..."
           unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+          echo "Searching for FalconVPN Gradle project..."
 
           PROJECT_DIR=""
 
           while IFS= read -r GRADLE_FILE; do
-            CANDIDATE="$(dirname "$(dirname "$GRADLE_FILE")")"
 
-            # استبعاد مشروع Pantegnos الداخلي
+            APP_DIR="$(dirname "$GRADLE_FILE")"
+            CANDIDATE="$(dirname "$APP_DIR")"
+
+            # Exclude the internal Pantegnos Android project.
             case "$CANDIDATE" in
               */third_party/*|*/Pantegnos/*)
                 continue
                 ;;
             esac
 
-            # التأكد أنه تطبيق FalconVPN الحقيقي
-            if [ -f "$CANDIDATE/app/src/main/java/com/falconvpn/app/MainActivity.kt" ]; then
-              PROJECT_DIR="$CANDIDATE"
-              break
+            # Confirm this is the FalconVPN application.
+            if [ ! -f "$CANDIDATE/app/src/main/java/com/falconvpn/app/MainActivity.kt" ]; then
+              continue
             fi
 
-          done < <(find "$EXTRACT_DIR" -type f -path "*/app/build.gradle.kts")
+            if [ ! -f "$CANDIDATE/settings.gradle.kts" ] && \
+               [ ! -f "$CANDIDATE/settings.gradle" ]; then
+              continue
+            fi
+
+            PROJECT_DIR="$CANDIDATE"
+            break
+
+          done < <(
+            find "$EXTRACT_DIR" \
+              -type f \
+              -path "*/app/build.gradle.kts"
+          )
 
           if [ -z "$PROJECT_DIR" ]; then
             echo "::error::FalconVPN Android project was not found."
-            echo "Detected Gradle projects:"
-            find "$EXTRACT_DIR" -type f -path "*/app/build.gradle.kts"
-            exit 1
-          fi
 
-          if [ ! -f "$PROJECT_DIR/settings.gradle.kts" ] && \
-             [ ! -f "$PROJECT_DIR/settings.gradle" ]; then
-            echo "::error::FalconVPN settings file is missing."
+            echo "Detected Gradle files:"
+            find "$EXTRACT_DIR" \
+              -type f \
+              \( -name "build.gradle" -o -name "build.gradle.kts" \)
+
+            echo "Detected important files:"
+            find "$EXTRACT_DIR" \
+              -type f \
+              \( -name "MainActivity.kt" -o -name "settings.gradle" -o -name "settings.gradle.kts" -o -name "gradlew" \)
+
             exit 1
           fi
 
@@ -96,11 +130,25 @@ jobs:
           echo "Correct FalconVPN project:"
           echo "$PROJECT_DIR"
 
+          echo "Checking project files..."
+
+          ls -la "$PROJECT_DIR"
+
+          if [ -f "$PROJECT_DIR/gradlew" ]; then
+            echo "Gradle wrapper exists."
+          else
+            echo "No Gradle wrapper found. Using installed Gradle 8.9."
+          fi
+
           {
             echo "## Selected Android project"
             echo "$PROJECT_DIR"
+            echo ""
+            echo "Gradle wrapper: $(if [ -f "$PROJECT_DIR/gradlew" ]; then echo present; else echo absent; fi)"
+            echo "Build tool: Gradle 8.9 installed on runner"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Locate libbox download script.
       - name: Locate libbox download script
         shell: bash
         run: |
@@ -109,23 +157,32 @@ jobs:
           if [ -f "$PROJECT_DIR/tools/fetch_libbox.sh" ]; then
             FETCH_SCRIPT="$PROJECT_DIR/tools/fetch_libbox.sh"
           else
-            FETCH_SCRIPT="$(find "$PROJECT_DIR" \
-              -type f -name fetch_libbox.sh \
-              -print -quit)"
+            FETCH_SCRIPT="$(
+              find "$PROJECT_DIR" \
+                -type f \
+                -name "fetch_libbox.sh" \
+                -print -quit
+            )"
 
             if [ -z "$FETCH_SCRIPT" ]; then
               echo "::error::fetch_libbox.sh not found."
+              find "$PROJECT_DIR" -maxdepth 5 -type f | head -200
               exit 1
             fi
 
             mkdir -p "$PROJECT_DIR/tools"
-            cp "$FETCH_SCRIPT" "$PROJECT_DIR/tools/fetch_libbox.sh"
+
+            cp "$FETCH_SCRIPT" \
+              "$PROJECT_DIR/tools/fetch_libbox.sh"
           fi
 
           chmod +x "$PROJECT_DIR/tools/fetch_libbox.sh"
 
+          mkdir -p "$PROJECT_DIR/build-reports"
+
           echo "libbox download script found."
 
+      # Prevent Native Pantegnos AAR conflicts with libbox.
       - name: Check Pantegnos dependencies
         shell: bash
         run: |
@@ -148,6 +205,7 @@ jobs:
 
           echo "WASM build dependency check passed."
 
+      # Download libbox.
       - name: Download libbox
         shell: bash
         run: |
@@ -158,8 +216,12 @@ jobs:
           mkdir -p app/libs build-reports
 
           if [ ! -f libbox.sha256 ]; then
-            printf '%s\n' "FIRST_DOWNLOAD_REVIEW_REQUIRED" > libbox.sha256
+            printf '%s\n' \
+              "FIRST_DOWNLOAD_REVIEW_REQUIRED" \
+              > libbox.sha256
           fi
+
+          echo "Downloading libbox..."
 
           TRUST_FIRST_DOWNLOAD=true \
           ABIS="$ABIS" \
@@ -173,7 +235,8 @@ jobs:
 
           SHA="$(sha256sum app/libs/libbox.aar | awk '{print $1}')"
 
-          echo "Downloaded libbox SHA-256: $SHA"
+          echo "Downloaded libbox SHA-256:"
+          echo "$SHA"
 
           {
             echo "## libbox SHA-256"
@@ -182,6 +245,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Build APK without requiring gradlew.
       - name: Build FalconVPN APK
         shell: bash
         run: |
@@ -189,20 +253,25 @@ jobs:
 
           cd "$PROJECT_DIR"
 
-          if [ ! -f gradlew ]; then
-            echo "::error::Gradle wrapper is missing from FalconVPN project."
-            exit 1
-          fi
+          mkdir -p build-reports
 
-          chmod +x gradlew
+          echo "Selected project:"
+          pwd
 
-          echo "Building FalconVPN, not the Pantegnos subproject."
+          echo "Using installed Gradle:"
+          gradle --version
 
-          ./gradlew :app:assembleDebug \
+          echo "Building FalconVPN APK..."
+
+          gradle :app:assembleDebug \
             --no-daemon \
             --stacktrace \
-            -PfalconAbis="$ABIS"
+            -PfalconAbis="$ABIS" \
+            2>&1 | tee build-reports/gradle-build.log
 
+          echo "Gradle build command completed."
+
+      # Verify the generated APK and WASM files.
       - name: Verify APK contents directly
         shell: bash
         run: |
@@ -214,38 +283,46 @@ jobs:
 
           if [ ! -s "$APK" ]; then
             echo "::error::FalconVPN APK was not generated."
-            find app/build/outputs -type f 2>/dev/null || true
+
+            find app/build/outputs \
+              -type f 2>/dev/null || true
+
             exit 1
           fi
 
           mkdir -p build-reports
 
-          unzip -l "$APK" > build-reports/apk-contents.txt
+          unzip -l "$APK" \
+            > build-reports/apk-contents.txt
 
           echo "Checking APK assets..."
 
-          grep -qi "pantegnos.wasm" build-reports/apk-contents.txt || {
-            echo "::error::pantegnos.wasm is missing from APK."
-            exit 1
-          }
+          grep -qi "pantegnos.wasm" \
+            build-reports/apk-contents.txt || {
+              echo "::error::pantegnos.wasm is missing from APK."
+              exit 1
+            }
 
-          grep -qi "wasm_exec.js" build-reports/apk-contents.txt || {
-            echo "::error::wasm_exec.js is missing from APK."
-            exit 1
-          }
+          grep -qi "wasm_exec.js" \
+            build-reports/apk-contents.txt || {
+              echo "::error::wasm_exec.js is missing from APK."
+              exit 1
+            }
 
-          grep -qi "LICENSE-AGPL-3.0.txt" build-reports/apk-contents.txt || {
-            echo "::error::Pantegnos license is missing from APK."
-            exit 1
-          }
+          grep -qi "LICENSE-AGPL-3.0.txt" \
+            build-reports/apk-contents.txt || {
+              echo "::error::Pantegnos license is missing from APK."
+              exit 1
+            }
 
           echo "APK contents verified successfully."
 
           {
             echo "## APK verification"
-            echo "All required WASM assets and license files were found."
+            echo "APK generated and required WASM assets and license files verified."
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Upload APK.
       - name: Upload FalconVPN APK
         uses: actions/upload-artifact@v4
         with:
@@ -254,11 +331,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Always upload reports, even if build fails.
       - name: Upload build reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: FalconVPN-WASM-Build-Reports
-          path: ${{ env.PROJECT_DIR }}/build-reports/
+          path: ${{ runner.temp }}/falcon-work/**/build-reports/
           if-no-files-found: ignore
           retention-days: 14
