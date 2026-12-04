@@ -1,3 +1,41 @@
+name: FalconVPN Android Build
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build FalconVPN APK
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install required tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y unzip rsync
+
       - name: Extract Falcon project ZIP
         shell: bash
         run: |
@@ -23,7 +61,6 @@
 
           SOURCE_DIR="$RUNNER_TEMP/falcon-source"
 
-          # Select Falcon root project, not nested Pantegnos project.
           if [ ! -f "$SOURCE_DIR/settings.gradle.kts" ]; then
             echo "::error::Falcon root settings.gradle.kts is missing."
             exit 1
@@ -44,7 +81,6 @@
             exit 1
           fi
 
-          # Verify exact source version.
           if ! grep -Eq 'versionName[[:space:]]*=[[:space:]]*"0\.32\.14"' \
             "$SOURCE_DIR/app/build.gradle.kts"; then
 
@@ -67,8 +103,53 @@
           grep -nE 'version(Code|Name)' \
             "$SOURCE_DIR/app/build.gradle.kts"
 
-          # Copy Falcon source into workspace.
           rsync -a --exclude='.github/' \
             "$SOURCE_DIR/" "$GITHUB_WORKSPACE/"
 
           echo "Falcon source extraction completed."
+
+      - name: Verify Gradle wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "./gradlew" ]; then
+            echo "::error::Gradle wrapper not found."
+            exit 1
+          fi
+
+          chmod +x ./gradlew
+
+          echo "Gradle wrapper verified."
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "::error::APK was not generated."
+            exit 1
+          fi
+
+          echo "APK generated successfully:"
+          ls -lh "$APK"
+
+          sha256sum "$APK"
+
+      - name: Upload FalconVPN APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-v0.32.14-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
