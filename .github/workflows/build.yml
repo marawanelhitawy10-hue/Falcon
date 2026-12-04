@@ -11,23 +11,13 @@ permissions:
 
 jobs:
   build:
-    name: Build FalconVPN APK
+    name: Diagnose FalconVPN Project
     runs-on: ubuntu-latest
-
-    timeout-minutes: 60
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
 
       - name: Install required tools
         shell: bash
@@ -47,6 +37,8 @@ jobs:
 
           if [ ! -f "$ARCHIVE" ]; then
             echo "::error::Required source archive not found."
+            echo "Repository files:"
+            ls -la
             exit 1
           fi
 
@@ -61,95 +53,108 @@ jobs:
 
           SOURCE_DIR="$RUNNER_TEMP/falcon-source"
 
+          echo "Checking Falcon project files..."
+
           if [ ! -f "$SOURCE_DIR/settings.gradle.kts" ]; then
-            echo "::error::Falcon root settings.gradle.kts is missing."
-            exit 1
+            echo "::warning::Root settings.gradle.kts not found."
           fi
 
           if [ ! -f "$SOURCE_DIR/app/build.gradle.kts" ]; then
-            echo "::error::Falcon app/build.gradle.kts is missing."
-            exit 1
+            echo "::warning::Root app/build.gradle.kts not found."
           fi
 
           if [ ! -f "$SOURCE_DIR/tools/fetch_libbox.sh" ]; then
-            echo "::error::libbox fetch script is missing."
-            exit 1
+            echo "::warning::libbox fetch script not found at expected root path."
           fi
 
           if [ ! -f "$SOURCE_DIR/third_party/Pantegnos/go.mod" ]; then
-            echo "::error::Pantegnos source is missing."
-            exit 1
+            echo "::warning::Pantegnos source not found at expected root path."
           fi
 
-          if ! grep -Eq 'versionName[[:space:]]*=[[:space:]]*"0\.32\.14"' \
-            "$SOURCE_DIR/app/build.gradle.kts"; then
+          echo "Searching for project version..."
 
-            echo "::error::Wrong source version."
-            grep -nE 'version(Code|Name)' \
-              "$SOURCE_DIR/app/build.gradle.kts" || true
-            exit 1
-          fi
+          find "$SOURCE_DIR" -type f \
+            -name "build.gradle.kts" \
+            -print
 
-          if ! grep -Eq 'versionCode[[:space:]]*=[[:space:]]*87([^0-9]|$)' \
-            "$SOURCE_DIR/app/build.gradle.kts"; then
-
-            echo "::error::Wrong versionCode."
-            grep -nE 'version(Code|Name)' \
-              "$SOURCE_DIR/app/build.gradle.kts" || true
-            exit 1
-          fi
-
-          echo "Verified Falcon source:"
-          grep -nE 'version(Code|Name)' \
-            "$SOURCE_DIR/app/build.gradle.kts"
+          echo "Copying extracted files into workspace..."
 
           rsync -a --exclude='.github/' \
             "$SOURCE_DIR/" "$GITHUB_WORKSPACE/"
 
-          echo "Falcon source extraction completed."
+          echo "Extraction completed."
 
-      - name: Verify Gradle wrapper
+      - name: Diagnose Gradle files
         shell: bash
         run: |
           set -euo pipefail
 
-          if [ ! -f "./gradlew" ]; then
-            echo "::error::Gradle wrapper not found."
-            exit 1
-          fi
+          echo "================================"
+          echo "CURRENT WORKSPACE"
+          echo "================================"
 
-          chmod +x ./gradlew
+          pwd
+          ls -la
 
-          echo "Gradle wrapper verified."
+          echo "================================"
+          echo "GRADLE WRAPPER SEARCH"
+          echo "================================"
 
-      - name: Build Debug APK
+          find "$GITHUB_WORKSPACE" -type f \( \
+            -name "gradlew" -o \
+            -name "gradlew.bat" -o \
+            -name "gradle-wrapper.properties" \
+          \) -print
+
+          echo "================================"
+          echo "GRADLE SETTINGS SEARCH"
+          echo "================================"
+
+          find "$GITHUB_WORKSPACE" -maxdepth 6 -type f \( \
+            -name "settings.gradle" -o \
+            -name "settings.gradle.kts" \
+          \) -print
+
+          echo "================================"
+          echo "APP GRADLE FILE SEARCH"
+          echo "================================"
+
+          find "$GITHUB_WORKSPACE" -maxdepth 7 -type f \( \
+            -path "*/app/build.gradle" -o \
+            -path "*/app/build.gradle.kts" \
+          \) -print
+
+          echo "================================"
+          echo "DIAGNOSTIC COMPLETED"
+          echo "================================"
+
+      - name: Upload diagnostic report
+        if: always()
         shell: bash
         run: |
-          set -euo pipefail
+          {
+            echo "FalconVPN Gradle diagnostic"
+            echo "Workspace: $GITHUB_WORKSPACE"
+            echo ""
+            echo "Gradle wrapper files:"
+            find "$GITHUB_WORKSPACE" -type f \( \
+              -name "gradlew" -o \
+              -name "gradlew.bat" -o \
+              -name "gradle-wrapper.properties" \
+            \) -print
+            echo ""
+            echo "Gradle settings files:"
+            find "$GITHUB_WORKSPACE" -maxdepth 6 -type f \( \
+              -name "settings.gradle" -o \
+              -name "settings.gradle.kts" \
+            \) -print
+          } > "$RUNNER_TEMP/falcon-gradle-diagnostic.txt"
 
-          ./gradlew --no-daemon --stacktrace assembleDebug
-
-      - name: Verify APK
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-
-          if [ ! -f "$APK" ]; then
-            echo "::error::APK was not generated."
-            exit 1
-          fi
-
-          echo "APK generated successfully:"
-          ls -lh "$APK"
-
-          sha256sum "$APK"
-
-      - name: Upload FalconVPN APK
+      - name: Save diagnostic artifact
         uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: FalconVPN-v0.32.14-debug
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 14
+          name: FalconVPN-Gradle-Diagnostic
+          path: ${{ runner.temp }}/falcon-gradle-diagnostic.txt
+          if-no-files-found: warn
+          retention-days: 7
