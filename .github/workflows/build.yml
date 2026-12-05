@@ -59,7 +59,7 @@ jobs:
             find "$EXTRACT" -maxdepth 4 -type f \( -name settings.gradle.kts -o -name build.gradle.kts \) -print
             exit 1
           fi
-          SOURCE_DIR="\( (dirname " \){SETTINGS[0]}")"
+          SOURCE_DIR="$(dirname "${SETTINGS[0]}")"
           for required in build.gradle.kts app/build.gradle.kts tools/fetch_libbox.sh third_party/Pantegnos/go.mod third_party/Pantegnos/go.sum; do
             test -f "$SOURCE_DIR/$required" || { echo "::error::Missing source file: $required"; exit 1; }
           done
@@ -85,20 +85,27 @@ jobs:
           echo "Verified app version:"
           grep -nE 'version(Code|Name)' app/build.gradle.kts
 
-      - name: Normalize HC decoder ELF before native link
+      - name: Apply and verify normalized HC decoder
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y patchelf
           DECODER="app/src/main/jniLibs/arm64-v8a/libdecryptor_core.so"
+          # The source ZIP ships the un-normalized decoder; overlay the fixed one
+          # committed at patches/libdecryptor_core.so (repo root, next to the ZIP).
+          test -s patches/libdecryptor_core.so || { echo "::error::Missing patches/libdecryptor_core.so"; exit 1; }
+          cp patches/libdecryptor_core.so "$DECODER"
           test -s "$DECODER"
-          patchelf --set-soname libdecryptor_core.so --remove-rpath "$DECODER"
-          readelf -d "$DECODER" | grep -F 'Library soname: [libdecryptor_core.so]'
-          if readelf -d "$DECODER" | grep -E '/home/runner/|/data/data/com.termux/'; then
-            echo "Host path still embedded in decoder" >&2
-            exit 1
+          readelf -d "$DECODER" | grep -E 'SONAME|RPATH|RUNPATH|NEEDED|HASH' || true
+          # Do NOT run patchelf here: it produced a decoder that Android rejects with
+          # "empty/missing DT_HASH/DT_GNU_HASH". The committed library carries SONAME.
+          readelf -d "$DECODER" | grep -F 'Library soname: [libdecryptor_core.so]' || {
+            echo "::error::libdecryptor_core.so has no SONAME; commit the normalized library"; exit 1; }
+          readelf -d "$DECODER" | grep -E 'GNU_HASH|\(HASH\)' >/dev/null || {
+            echo "::error::decoder has no hash table"; exit 1; }
+          if readelf -d "$DECODER" | grep -E 'RPATH|RUNPATH|/home/runner/|/data/data/com.termux/'; then
+            echo "::error::Host-specific ELF path remains in decoder"; exit 1
           fi
+          sha256sum "$DECODER"
 
       - name: Set up Go for Pantegnos WebAssembly
         uses: actions/setup-go@v5
@@ -145,13 +152,21 @@ jobs:
           APK="app/build/outputs/apk/debug/app-debug.apk"
           TMP="$(mktemp -d)"
           unzip -q "$APK" 'lib/arm64-v8a/libhc_jni.so' 'lib/arm64-v8a/libdecryptor_core.so' -d "$TMP"
-          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          READELF="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          test -x "$READELF"
           JNI="$TMP/lib/arm64-v8a/libhc_jni.so"
           CORE="$TMP/lib/arm64-v8a/libdecryptor_core.so"
+          echo 'JNI dynamic section:';     "$READELF" -d "$JNI"
+          echo 'Decoder dynamic section:'; "$READELF" -d "$CORE"
           "$READELF" -d "$JNI" | grep -F 'Shared library: [libdecryptor_core.so]'
-          ! "$READELF" -d "$JNI" | grep -E 'Shared library: \[[^]]*/'
+          if "$READELF" -d "$JNI" | grep -E 'Shared library: \[[^]]*/'; then
+            echo "::error::libhc_jni.so still has an absolute DT_NEEDED path"; exit 1
+          fi
           "$READELF" -d "$CORE" | grep -F 'Library soname: [libdecryptor_core.so]'
-          ! "$READELF" -d "$CORE" | grep -E 'RPATH|RUNPATH|/home/runner/|/data/data/com.termux/'
+          if "$READELF" -d "$CORE" | grep -E 'RPATH|RUNPATH|/home/runner/|/data/data/com.termux/'; then
+            echo "::error::Decoder still has host-specific ELF paths"; exit 1
+          fi
+          echo 'HC native ELF metadata verification passed.'
 
       - name: Run unit tests (required)
         run: gradle :app:testDebugUnitTest --no-daemon --stacktrace -PfalconAbis="$ABIS"
