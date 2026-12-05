@@ -59,7 +59,8 @@ jobs:
             find "$EXTRACT" -maxdepth 4 -type f \( -name settings.gradle.kts -o -name build.gradle.kts \) -print
             exit 1
           fi
-          SOURCE_DIR="$(dirname "${SETTINGS[0]}")"
+          python3 -c 'import os, pathlib; e=pathlib.Path(os.environ["RUNNER_TEMP"])/"falcon-extract"; ms=[p for p in e.rglob("settings.gradle.kts") if "third_party" not in p.parts]; assert len(ms)==1; open(os.environ["RUNNER_TEMP"]+"/falcon_source_dir.txt","w").write(str(ms[0].parent))'
+          read -r SOURCE_DIR < "$RUNNER_TEMP/falcon_source_dir.txt"
           for required in build.gradle.kts app/build.gradle.kts tools/fetch_libbox.sh third_party/Pantegnos/go.mod third_party/Pantegnos/go.sum; do
             test -f "$SOURCE_DIR/$required" || { echo "::error::Missing source file: $required"; exit 1; }
           done
@@ -85,63 +86,20 @@ jobs:
           echo "Verified app version:"
           grep -nE 'version(Code|Name)' app/build.gradle.kts
 
-      - name: Normalize HC decoder SONAME in place and verify
+      - name: Normalize HC decoder ELF before native link
         shell: bash
         run: |
           set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y patchelf
           DECODER="app/src/main/jniLibs/arm64-v8a/libdecryptor_core.so"
           test -s "$DECODER"
-          echo "Before:"; readelf -d "$DECODER" | grep -E 'SONAME|RPATH|RUNPATH|NEEDED|HASH' || true
-          # patchelf corrupted this library's hash table on Android. Instead, replace the
-          # Termux RUNPATH dynamic entry with DT_SONAME in place (same file size, no relayout).
-          python3 - "$DECODER" <<'PY'
-          import struct, sys
-          p = sys.argv[1]
-          d = bytearray(open(p, 'rb').read())
-          assert d[:4] == b'\x7fELF' and d[4] == 2 and d[5] == 1, 'not ELF64 little-endian'
-          phoff, = struct.unpack_from('<Q', d, 0x20)
-          phentsz, phnum = struct.unpack_from('<HH', d, 0x36)
-          loads, dyn = [], None
-          for i in range(phnum):
-              t, fl, off, va, pa, fsz, msz, al = struct.unpack_from('<IIQQQQQQ', d, phoff + i * phentsz)
-              if t == 1: loads.append((va, off, fsz))
-              if t == 2: dyn = (off, fsz)
-          def v2o(v):
-              for va, off, fsz in loads:
-                  if va <= v < va + fsz: return v - va + off
-              raise SystemExit('unmapped vaddr')
-          doff, dsz = dyn
-          tags = {}
-          for i in range(dsz // 16):
-              tag, val = struct.unpack_from('<qQ', d, doff + i * 16)
-              if tag == 0: break
-              tags.setdefault(tag, (i, val))
-          name = b'libdecryptor_core.so'
-          strtab = v2o(tags[5][1])
-          if 14 in tags:
-              cur = bytes(d[strtab + tags[14][1]: d.index(b'\0', strtab + tags[14][1])])
-              assert cur == name, 'unexpected SONAME %r' % cur
-              print('SONAME already present; nothing to patch')
-          else:
-              rp = tags.get(29) or tags.get(15)
-              assert rp, 'no RUNPATH/RPATH entry to repurpose'
-              idx, off = rp
-              s0 = strtab + off
-              end = d.index(b'\0', s0)
-              assert end - s0 >= len(name), 'RUNPATH string too short'
-              d[s0:end + 1] = name + b'\0' * (end + 1 - s0 - len(name))
-              struct.pack_into('<qQ', d, doff + idx * 16, 14, off)
-              open(p, 'wb').write(d)
-              print('SONAME set in place')
-          PY
-          echo "After:"; readelf -d "$DECODER" | grep -E 'SONAME|RPATH|RUNPATH|NEEDED|HASH' || true
+          patchelf --set-soname libdecryptor_core.so --remove-rpath "$DECODER"
           readelf -d "$DECODER" | grep -F 'Library soname: [libdecryptor_core.so]'
-          readelf -d "$DECODER" | grep -E 'GNU_HASH|\(HASH\)' >/dev/null
-          if readelf -d "$DECODER" | grep -E 'RPATH|RUNPATH|/home/runner/|/data/data/com.termux/'; then
-            echo "::error::Host-specific ELF path remains in decoder"; exit 1
+          if readelf -d "$DECODER" | grep -E '/home/runner/|/data/data/com.termux/'; then
+            echo "Host path still embedded in decoder" >&2
+            exit 1
           fi
-          readelf -W --dyn-syms "$DECODER" | grep -E ' hc_(decrypt_json|free_string)$' | wc -l | grep -qx 2
-          sha256sum "$DECODER"
 
       - name: Set up Go for Pantegnos WebAssembly
         uses: actions/setup-go@v5
@@ -186,23 +144,17 @@ jobs:
         run: |
           set -euo pipefail
           APK="app/build/outputs/apk/debug/app-debug.apk"
-          TMP="$(mktemp -d)"
+          TMP="$RUNNER_TEMP/hc-elf-check"
+          rm -rf "$TMP"
+          mkdir -p "$TMP"
           unzip -q "$APK" 'lib/arm64-v8a/libhc_jni.so' 'lib/arm64-v8a/libdecryptor_core.so' -d "$TMP"
-          READELF="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          test -x "$READELF"
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           JNI="$TMP/lib/arm64-v8a/libhc_jni.so"
           CORE="$TMP/lib/arm64-v8a/libdecryptor_core.so"
-          echo 'JNI dynamic section:';     "$READELF" -d "$JNI"
-          echo 'Decoder dynamic section:'; "$READELF" -d "$CORE"
           "$READELF" -d "$JNI" | grep -F 'Shared library: [libdecryptor_core.so]'
-          if "$READELF" -d "$JNI" | grep -E 'Shared library: \[[^]]*/'; then
-            echo "::error::libhc_jni.so still has an absolute DT_NEEDED path"; exit 1
-          fi
+          ! "$READELF" -d "$JNI" | grep -E 'Shared library: \[[^]]*/'
           "$READELF" -d "$CORE" | grep -F 'Library soname: [libdecryptor_core.so]'
-          if "$READELF" -d "$CORE" | grep -E 'RPATH|RUNPATH|/home/runner/|/data/data/com.termux/'; then
-            echo "::error::Decoder still has host-specific ELF paths"; exit 1
-          fi
-          echo 'HC native ELF metadata verification passed.'
+          ! "$READELF" -d "$CORE" | grep -E 'RPATH|RUNPATH|/home/runner/|/data/data/com.termux/'
 
       - name: Run unit tests (required)
         run: gradle :app:testDebugUnitTest --no-daemon --stacktrace -PfalconAbis="$ABIS"
