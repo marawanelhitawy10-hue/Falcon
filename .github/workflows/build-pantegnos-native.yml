@@ -1,0 +1,160 @@
+name: FalconVPN Pantegnos Native AAR
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'FalconVPN-v0.32.8-HC-SLOT-DIAGNOSTICS.zip'
+      - '.github/workflows/build-pantegnos-native.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pantegnos-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-native:
+    name: Build Pantegnos Android Native AAR
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout Falcon repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache: false
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK
+        run: sdkmanager 'ndk;27.2.12479018'
+
+      - name: Locate and extract Pantegnos from the exact Falcon source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="FalconVPN-v0.32.8-HC-SLOT-DIAGNOSTICS.zip"
+          if [ ! -f "$ZIP" ]; then
+            echo "::error::Required source archive not found at repository root: $ZIP"
+            ls -lah
+            exit 1
+          fi
+          mkdir -p extracted output
+          unzip -q "$ZIP" -d extracted
+          mapfile -t GO_MODS < <(find extracted -type f -path '*/third_party/Pantegnos/go.mod' -print)
+          if [ "${#GO_MODS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one third_party/Pantegnos/go.mod; found ${#GO_MODS[@]}"
+            find extracted -type f -name go.mod -print
+            exit 1
+          fi
+          PANTE_DIR="$(dirname "${GO_MODS[0]}")"
+          test -f "$PANTE_DIR/internal/mobile"/*.go
+          echo "PANTE_DIR=$PANTE_DIR" >> "$GITHUB_ENV"
+          echo "Pantegnos source: $PANTE_DIR"
+          echo "Go module:"
+          head -n 8 "$PANTE_DIR/go.mod"
+
+      - name: Create Native Bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PANTE_DIR"
+          mkdir -p mobilebridge
+          cat > mobilebridge/bridge.go <<'EOF'
+          package mobilebridge
+
+          import (
+            "encoding/json"
+            "Pantegnos/internal/mobile"
+          )
+
+          func InspectJSON(name string, data []byte) string {
+            result := (mobile.Engine{}).Inspect(name, data)
+            output, err := json.Marshal(result)
+            if err != nil { return `{"error":"inspection serialization failed"}` }
+            return string(output)
+          }
+
+          func DecryptJSON(name string, data []byte, password string) string {
+            result := (mobile.Engine{}).Decrypt(name, data, password)
+            output, err := json.Marshal(result)
+            if err != nil { return `{"error":"decryption serialization failed"}` }
+            return string(output)
+          }
+          EOF
+
+      - name: Test Pantegnos Go engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PANTE_DIR"
+          go test ./internal/...
+
+      - name: Install gomobile
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize Android toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          test -d "$ANDROID_NDK_HOME" || { echo "::error::Android NDK not found: $ANDROID_NDK_HOME"; exit 1; }
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+          gomobile init
+
+      - name: Build Native AAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          gomobile bind -v -target=android/arm64 -androidapi=26 \
+            -o "$GITHUB_WORKSPACE/output/pantegnos-native.aar" ./mobilebridge
+          test -s "$GITHUB_WORKSPACE/output/pantegnos-native.aar"
+
+      - name: Verify AAR integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import io, zipfile
+          from pathlib import Path
+          aar = Path('output/pantegnos-native.aar')
+          if not aar.is_file() or aar.stat().st_size == 0:
+              raise SystemExit('AAR missing or empty')
+          with zipfile.ZipFile(aar) as z:
+              bad = z.testzip()
+              if bad: raise SystemExit(f'Corrupt AAR entry: {bad}')
+              names = set(z.namelist())
+              required = {'AndroidManifest.xml', 'classes.jar', 'jni/arm64-v8a/libgojni.so'}
+              missing = required - names
+              if missing: raise SystemExit('Missing AAR entries: ' + ', '.join(sorted(missing)))
+              with zipfile.ZipFile(io.BytesIO(z.read('classes.jar'))) as jar:
+                  bad_jar = jar.testzip()
+                  if bad_jar: raise SystemExit(f'Corrupt classes.jar entry: {bad_jar}')
+          print('Pantegnos Native AAR integrity: PASS')
+          PY
+          sha256sum output/pantegnos-native.aar | tee output/AAR-SHA256.txt
+
+      - name: Upload Native AAR and build log
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pantegnos-Native-AAR
+          path: output/
+          if-no-files-found: error
+          retention-days: 14
