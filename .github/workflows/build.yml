@@ -1,0 +1,203 @@
+name: Falcon VPN Android Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      trust_first_download:
+        description: "Allow first libbox download when SHA-256 differs from the pinned value; review before changing the pin."
+        type: boolean
+        default: false
+      abis:
+        description: "Native ABIs to package"
+        type: string
+        default: "arm64-v8a"
+      libbox_url:
+        description: "Optional custom libbox.aar URL (leave empty for the pinned release)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: falcon-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and verify APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ABIS: ${{ inputs.abis || 'arm64-v8a' }}
+      TRUST_FIRST_DOWNLOAD: ${{ inputs.trust_first_download && 'true' || 'false' }}
+      LIBBOX_URL: ${{ inputs.libbox_url }}
+      SOURCE_ARCHIVE: FalconVPN-v0.34.2-HC-MODE2-DIAGNOSTIC-FIX.zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Supports both layouts:
+      # 1) normal source files at repository root;
+      # 2) source ZIP at repository root (the current Falcon repository layout).
+      - name: Resolve and validate Falcon project directory
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          is_project_root() {
+            local dir="$1"
+            [[ -f "$dir/settings.gradle.kts" && \
+               -f "$dir/app/build.gradle.kts" && \
+               -f "$dir/tools/fetch_libbox.sh" && \
+               -f "$dir/third_party/Pantegnos/go.mod" && \
+               -f "$dir/third_party/Pantegnos/go.sum" ]]
+          }
+
+          if is_project_root "$GITHUB_WORKSPACE"; then
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+            echo "Detected Android project directly at repository root."
+          else
+            ARCHIVE_PATH="$GITHUB_WORKSPACE/$SOURCE_ARCHIVE"
+            if [[ ! -f "$ARCHIVE_PATH" ]]; then
+              echo "::error::Neither a Gradle project nor the expected source archive exists."
+              echo "Expected archive: $SOURCE_ARCHIVE"
+              echo "Repository root contents:"
+              ls -lah "$GITHUB_WORKSPACE"
+              exit 1
+            fi
+
+            EXTRACT_DIR="$GITHUB_WORKSPACE/.falcon-source-extract"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            echo "Source archive SHA-256:"
+            sha256sum "$ARCHIVE_PATH"
+            unzip -q "$ARCHIVE_PATH" -d "$EXTRACT_DIR"
+
+            # Ignore the nested Pantegnos Android sample Gradle project.
+            mapfile -t SETTINGS_FILES < <(
+              find "$EXTRACT_DIR" -type f -name settings.gradle.kts \
+                -not -path '*/third_party/*' -print
+            )
+            if [[ "${#SETTINGS_FILES[@]}" -ne 1 ]]; then
+              echo "::error::Expected exactly one Falcon root settings.gradle.kts; found ${#SETTINGS_FILES[@]}"
+              find "$EXTRACT_DIR" -maxdepth 5 -type f \
+                \( -name settings.gradle.kts -o -name app.gradle.kts -o -name build.gradle.kts \) -print
+              exit 1
+            fi
+
+            PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
+            if ! is_project_root "$PROJECT_DIR"; then
+              echo "::error::The extracted archive does not contain the complete Falcon project."
+              echo "Resolved directory: $PROJECT_DIR"
+              find "$PROJECT_DIR" -maxdepth 3 -type f | sort | head -200
+              exit 1
+            fi
+            echo "Extracted project directory: $PROJECT_DIR"
+          fi
+
+          echo "Resolved project version:"
+          grep -nE 'version(Code|Name)' "$PROJECT_DIR/app/build.gradle.kts"
+          grep -Eq 'versionName[[:space:]]*=[[:space:]]*"0\.34\.2"' "$PROJECT_DIR/app/build.gradle.kts" || {
+            echo "::error::Expected versionName 0.34.2 in the selected source."
+            exit 1
+          }
+          grep -Eq 'versionCode[[:space:]]*=[[:space:]]*87([^0-9]|$)' "$PROJECT_DIR/app/build.gradle.kts" || {
+            echo "::error::Expected versionCode 87 in the selected source."
+            exit 1
+          }
+
+          PROJECT_REL="${PROJECT_DIR#"$GITHUB_WORKSPACE"/}"
+          [[ "$PROJECT_DIR" == "$GITHUB_WORKSPACE" ]] && PROJECT_REL="."
+          echo "project_dir=$PROJECT_REL" >> "$GITHUB_OUTPUT"
+          echo "Falcon source resolved successfully: $PROJECT_REL"
+
+      - name: Set up Go for Pantegnos WebAssembly
+        if: success()
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: ${{ steps.source.outputs.project_dir }}/third_party/Pantegnos/go.sum
+
+      - name: Set up Java 17
+        if: success()
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        if: success()
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK components
+        if: success()
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.22.1' 'ndk;27.2.12479018'
+
+      - name: Set up Gradle
+        if: success()
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Download and verify libbox
+        if: success()
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: bash tools/fetch_libbox.sh "$LIBBOX_URL"
+
+      - name: Build APK and verify packaged contents
+        if: success()
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        run: gradle :app:verifyDebugApkContents --no-daemon --stacktrace -PfalconAbis="$ABIS"
+
+      - name: Verify HC native ELF dependencies
+        if: success()
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        run: bash tools/verify_hc_native_linkage.sh app/build/outputs/apk/debug/app-debug.apk arm64-v8a
+
+      - name: Run unit tests (required)
+        if: success()
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace -PfalconAbis="$ABIS"
+
+      - name: Create APK checksum
+        if: success()
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd app/build/outputs/apk/debug
+          sha256sum *.apk | tee SHA256SUMS.txt
+          { echo '### APK checksum'; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload FalconVPN APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-v0.34.2-debug-APK
+          path: |
+            ${{ steps.source.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
+            ${{ steps.source.outputs.project_dir }}/app/build/outputs/apk/debug/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Run Android lint (non-blocking)
+        if: success()
+        continue-on-error: true
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        run: gradle :app:lintDebug --no-daemon --stacktrace -PfalconAbis="$ABIS"
+
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-v0.34.2-build-reports
+          path: |
+            ${{ steps.source.outputs.project_dir }}/app/build/reports/tests/testDebugUnitTest/
+            ${{ steps.source.outputs.project_dir }}/app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore
