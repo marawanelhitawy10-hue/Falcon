@@ -1,0 +1,212 @@
+name: Falcon VPN Android Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      trust_first_download:
+        description: "Allow a first libbox download when SHA-256 differs; review before changing the pin."
+        type: boolean
+        default: false
+      abis:
+        description: "Native ABIs to package"
+        type: string
+        default: "arm64-v8a"
+      openvpn:
+        description: "Build the OpenVPN 3 engine (VPN Gate). Turn off to get an APK without it if the native build fails."
+        type: boolean
+        default: true
+      libbox_url:
+        description: "Optional custom libbox.aar URL"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: falcon-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and verify APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      ABIS: ${{ inputs.abis || 'arm64-v8a' }}
+      TRUST_FIRST_DOWNLOAD: ${{ inputs.trust_first_download && 'true' || 'false' }}
+      LIBBOX_URL: ${{ inputs.libbox_url }}
+      # push-triggered runs have no inputs: OpenVPN defaults to ON there.
+      FALCON_OPENVPN: ${{ (github.event_name == 'workflow_dispatch' && inputs.openvpn == false) && 'false' || 'true' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract and verify Falcon source ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Auto-detect the source ZIP so a new version never needs a workflow edit.
+          mapfile -t ZIPS < <(find . -maxdepth 1 -type f -name 'FalconVPN-*.zip' ! -iname '*apk*' ! -iname '*debug*' -print | sort)
+          if [ "${#ZIPS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one FalconVPN source ZIP at repo root (APK/debug ZIPs are ignored); found ${#ZIPS[@]}. Remove old source ZIPs and keep only the current source archive."
+            ls -lah
+            exit 1
+          fi
+          ARCHIVE="${ZIPS[0]}"
+          echo "Archive checksum:"
+          sha256sum "$ARCHIVE"
+          EXTRACT="$RUNNER_TEMP/falcon-extract"
+          mkdir -p "$EXTRACT"
+          unzip -q "$ARCHIVE" -d "$EXTRACT"
+          mapfile -t SETTINGS < <(find "$EXTRACT" -type f -name settings.gradle.kts -not -path '*/third_party/*' -print)
+          if [ "${#SETTINGS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one Falcon settings.gradle.kts; found ${#SETTINGS[@]}"
+            find "$EXTRACT" -maxdepth 4 -type f \( -name settings.gradle.kts -o -name build.gradle.kts \) -print
+            exit 1
+          fi
+          SOURCE_DIR="$(dirname "${SETTINGS[0]}")"
+          for required in build.gradle.kts app/build.gradle.kts tools/fetch_libbox.sh third_party/Pantegnos/go.mod third_party/Pantegnos/go.sum; do
+            test -f "$SOURCE_DIR/$required" || { echo "::error::Missing source file: $required"; exit 1; }
+          done
+          echo "Resolved source directory: $SOURCE_DIR"
+          echo "Embedded app version (source of truth):"
+          grep -nE 'version(Code|Name)' "$SOURCE_DIR/app/build.gradle.kts"
+          APP_VERSION="$(grep -E 'versionName' "$SOURCE_DIR/app/build.gradle.kts" | sed -E 's/.*"([^"]+)".*/\1/' | head -n1)"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          rsync -a --exclude='/.github/' "$SOURCE_DIR/" "$GITHUB_WORKSPACE/"
+          echo "Falcon source copied to workspace."
+
+      - name: Verify extracted project layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f settings.gradle.kts
+          test -f app/build.gradle.kts
+          test -f tools/fetch_libbox.sh
+          test -f tools/fetch_openvpn3.sh
+          test -f third_party/openvpn3.pins
+          test -f third_party/Pantegnos/go.mod
+          test -f app/src/main/cpp/CMakeLists.txt
+          test -f app/src/main/cpp/falcon_ovpn_jni.cpp
+          test -f app/src/main/jniLibs/arm64-v8a/libdecryptor_core.so
+          echo "Verified app version:"
+          grep -nE 'version(Code|Name)' app/build.gradle.kts
+
+      - name: Set up Go for Pantegnos WebAssembly
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: third_party/Pantegnos/go.sum
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.22.1' 'ndk;27.2.12479018'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Download and verify libbox
+        shell: bash
+        run: bash tools/fetch_libbox.sh "$LIBBOX_URL"
+
+      - name: Upload libbox API report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libbox-api-report
+          path: build-reports/
+          if-no-files-found: ignore
+
+      - name: Fetch OpenVPN 3 engine sources
+        if: env.FALCON_OPENVPN == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/fetch_openvpn3.sh | tee openvpn3-pins.txt
+          { echo '### OpenVPN 3 engine revisions (copy into third_party/openvpn3.pins)'; echo '```'; grep '^PINNED' openvpn3-pins.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # mbedTLS 3.6 keeps part of its CMake build in a git submodule (framework/).
+          git -C third_party/openvpn3-deps/mbedtls submodule update --init --recursive --depth 1
+          test -f third_party/openvpn3-deps/mbedtls/framework/CMakeLists.txt
+          # Diagnostics for the JNI bridge: show the tun-builder / DNS API of the fetched revision.
+          {
+            D=third_party/openvpn3-deps/openvpn3
+            echo "---- tun builder API ----"; grep -n "tun_builder_" "$D/openvpn/tun/builder/base.hpp" | head -60
+            echo "---- dns.hpp ----"; grep -nE "struct |class |std::(vector|map)<|std::string " "$D/openvpn/client/dns.hpp" | head -80
+          } || true
+
+      - name: Build APK and verify packaged contents
+        run: gradle :app:verifyDebugApkContents --no-daemon --stacktrace -PfalconAbis="$ABIS" -PfalconOpenVpn="$FALCON_OPENVPN"
+
+      - name: Upload native build logs (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-build-logs
+          path: |
+            app/.cxx/**/*.txt
+            app/.cxx/**/*.log
+            app/.cxx/**/*.json
+          if-no-files-found: ignore
+
+      - name: Verify OpenVPN engine in APK
+        if: env.FALCON_OPENVPN == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ovpnchk" && cd "$RUNNER_TEMP/ovpnchk"
+          unzip -q -o "$GITHUB_WORKSPACE/app/build/outputs/apk/debug/app-debug.apk" 'lib/arm64-v8a/libfalcon_ovpn.so'
+          READELF="$(ls "$ANDROID_HOME"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf | head -n1)"
+          ls -la lib/arm64-v8a/libfalcon_ovpn.so
+          "$READELF" -d lib/arm64-v8a/libfalcon_ovpn.so | grep NEEDED || true
+          "$READELF" --dyn-syms lib/arm64-v8a/libfalcon_ovpn.so > ovpn-syms.txt 2>&1 || true
+          if grep -q 'Java_com_falconvpn_app_vpn_engine_OpenVpnNative_nativeConnect' ovpn-syms.txt; then
+            echo "libfalcon_ovpn.so present and exports nativeConnect"
+          else
+            echo "::warning::nativeConnect symbol not found in dynamic symbols (library is present)"
+          fi
+
+      - name: Verify native HC bridge dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/apkchk" && cd "$RUNNER_TEMP/apkchk"
+          unzip -q -o "$GITHUB_WORKSPACE/app/build/outputs/apk/debug/app-debug.apk" 'lib/arm64-v8a/libhc_jni.so'
+          READELF="$(ls "$ANDROID_HOME"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf | head -n1)"
+          "$READELF" -d lib/arm64-v8a/libhc_jni.so | grep NEEDED
+          if "$READELF" -d lib/arm64-v8a/libhc_jni.so | grep NEEDED | grep -q '/'; then
+            echo "::error::libhc_jni.so has a path-style DT_NEEDED; it will not load on devices"
+            exit 1
+          fi
+
+      - name: Run unit tests (required)
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace -PfalconAbis="$ABIS" -PfalconOpenVpn="$FALCON_OPENVPN"
+
+      - name: Create APK checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd app/build/outputs/apk/debug
+          sha256sum *.apk | tee SHA256SUMS.txt
+
+      - name: Upload FalconVPN APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FalconVPN-v${{ env.APP_VERSION }}-debug-APK
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/debug/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
