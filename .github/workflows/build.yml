@@ -38,7 +38,7 @@ jobs:
       ABIS: ${{ inputs.abis || 'arm64-v8a' }}
       TRUST_FIRST_DOWNLOAD: ${{ inputs.trust_first_download && 'true' || 'false' }}
       LIBBOX_URL: ${{ inputs.libbox_url }}
-      # push runs have no inputs: OpenVPN is ON. Only a manual run with openvpn=false turns it off.
+      # push-triggered runs have no inputs: OpenVPN defaults to ON there.
       FALCON_OPENVPN: ${{ (github.event_name == 'workflow_dispatch' && inputs.openvpn == false) && 'false' || 'true' }}
     steps:
       - name: Checkout repository
@@ -137,6 +137,9 @@ jobs:
           set -euo pipefail
           bash tools/fetch_openvpn3.sh | tee openvpn3-pins.txt
           { echo '### OpenVPN 3 engine revisions (copy into third_party/openvpn3.pins)'; echo '```'; grep '^PINNED' openvpn3-pins.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # mbedTLS 3.6 keeps part of its CMake build in a git submodule (framework/).
+          git -C third_party/openvpn3-deps/mbedtls submodule update --init --recursive --depth 1
+          test -f third_party/openvpn3-deps/mbedtls/framework/CMakeLists.txt
 
       - name: Build APK and verify packaged contents
         run: gradle :app:verifyDebugApkContents --no-daemon --stacktrace -PfalconAbis="$ABIS" -PfalconOpenVpn="$FALCON_OPENVPN"
