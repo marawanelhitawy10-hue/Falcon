@@ -38,8 +38,8 @@ jobs:
       ABIS: ${{ inputs.abis || 'arm64-v8a' }}
       TRUST_FIRST_DOWNLOAD: ${{ inputs.trust_first_download && 'true' || 'false' }}
       LIBBOX_URL: ${{ inputs.libbox_url }}
-      # push-triggered runs have no inputs: OpenVPN defaults to ON there.
-      FALCON_OPENVPN: ${{ (inputs.openvpn == false) && 'false' || 'true' }}
+      # push runs have no inputs: OpenVPN is ON. Only a manual run with openvpn=false turns it off.
+      FALCON_OPENVPN: ${{ (github.event_name == 'workflow_dispatch' && inputs.openvpn == false) && 'false' || 'true' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
